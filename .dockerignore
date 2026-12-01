@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+.git/
+.env
+.env.*
+credentials.json
+token.json
+docs/
+contexto_del_proyecto_para_antigravity.md
+index.html
+schema.sql
+AGENTS.md

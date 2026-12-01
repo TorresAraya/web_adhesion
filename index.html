@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Adhesión - Colegio de Higienistas Bucodentales de Canarias</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #f4f6f9;
+      color: #1f2937;
+      margin: 0;
+      padding: 24px 12px;
+    }
+    .container {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #fff;
+      padding: 32px;
+      border-radius: 10px;
+      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.08);
+    }
+    h1 { font-size: 1.4rem; margin-top: 0; color: #0f4c81; }
+    h2 {
+      font-size: 1.05rem;
+      margin-top: 28px;
+      padding-bottom: 6px;
+      border-bottom: 2px solid #e5e7eb;
+      color: #0f4c81;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    .full { grid-column: 1 / -1; }
+    label {
+      display: block;
+      font-size: 0.9rem;
+      font-weight: 600;
+      margin-bottom: 5px;
+    }
+    input[type="text"],
+    input[type="email"],
+    input[type="tel"],
+    input[type="date"],
+    input[type="number"],
+    select {
+      width: 100%;
+      padding: 9px 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 0.95rem;
+      box-sizing: border-box;
+    }
+    .options-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+      gap: 8px;
+      padding: 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #f8fafc;
+    }
+    .option-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 400;
+      margin: 0;
+      cursor: pointer;
+    }
+    .radio-row {
+      display: flex;
+      gap: 20px;
+      padding: 8px 0;
+    }
+    .file-box {
+      padding: 12px;
+      border: 1px dashed #94a3b8;
+      border-radius: 6px;
+      background: #f8fafc;
+      margin-bottom: 12px;
+    }
+    .hint {
+      font-size: 0.82rem;
+      color: #475569;
+      margin-top: 4px;
+    }
+    .hidden { display: none; }
+    button {
+      margin-top: 20px;
+      width: 100%;
+      padding: 12px;
+      background: #0f4c81;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { background: #94a3b8; cursor: wait; }
+    #mensaje {
+      margin-top: 16px;
+      padding: 12px;
+      border-radius: 6px;
+      display: none;
+      font-weight: 500;
+    }
+    #mensaje.ok { background: #dcfce7; color: #166534; display: block; }
+    #mensaje.error { background: #fee2e2; color: #991b1b; display: block; }
+    @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Documento de Adhesión - Colegio de Higienistas Bucodentales de Canarias</h1>
+
+    <form id="formAdhesion" enctype="multipart/form-data">
+      <!-- APARTADO 1 -->
+      <h2>1. Datos de identificación del/de la profesional</h2>
+      <div class="grid">
+        <div class="full">
+          <label for="nombre_apellidos">Nombre y Apellidos *</label>
+          <input type="text" id="nombre_apellidos" name="nombre_apellidos" required />
+        </div>
+
+        <div>
+          <label for="dni_nie">DNI / NIE *</label>
+          <input type="text" id="dni_nie" name="dni_nie" placeholder="Ej. 12345678A" required />
+        </div>
+
+        <div>
+          <label for="fecha_nacimiento">Fecha de nacimiento *</label>
+          <input type="date" id="fecha_nacimiento" name="fecha_nacimiento" required />
+        </div>
+
+        <div class="full">
+          <label for="domicilio_notificaciones">Domicilio (notificaciones) *</label>
+          <input type="text" id="domicilio_notificaciones" name="domicilio_notificaciones" required />
+        </div>
+
+        <div>
+          <label for="codigo_postal">Código Postal *</label>
+          <input type="text" id="codigo_postal" name="codigo_postal" maxlength="10" required />
+        </div>
+
+        <div>
+          <label for="localidad">Localidad *</label>
+          <input type="text" id="localidad" name="localidad" required />
+        </div>
+
+        <div>
+          <label for="id_isla_residencia">Isla de residencia *</label>
+          <select id="id_isla_residencia" name="id_isla_residencia" required>
+            <option value="">Selecciona una isla...</option>
+            <option value="1">Gran Canaria</option>
+            <option value="2">Tenerife</option>
+            <option value="3">Lanzarote</option>
+            <option value="4">Fuerteventura</option>
+            <option value="5">La Palma</option>
+            <option value="6">La Gomera</option>
+            <option value="7">El Hierro</option>
+            <option value="8">La Graciosa</option>
+          </select>
+        </div>
+
+        <div>
+          <label for="telefono">Teléfono de contacto *</label>
+          <input type="tel" id="telefono" name="telefono" required />
+        </div>
+
+        <div class="full">
+          <label for="email">Correo electrónico *</label>
+          <input type="email" id="email" name="email" required />
+        </div>
+      </div>
+
+      <!-- APARTADO 2 -->
+      <h2>2. Acreditación profesional y ejercicio en Canarias</h2>
+      <div class="grid">
+        <div class="full">
+          <label for="tipo_titulacion">Titulación habilitante *</label>
+          <select id="tipo_titulacion" name="tipo_titulacion" required>
+            <option value="">Selecciona una titulación...</option>
+            <option value="TS_LOGSE_LOE">Técnico Superior en Higiene Bucodental (LOGSE / LOE)</option>
+            <option value="TE_FP2">Técnico Especialista en Higiene Bucodental (FP II)</option>
+            <option value="OTRA">Otra titulación oficial equivalente / homologada</option>
+          </select>
+        </div>
+
+        <div class="full hidden" id="campo_otra_titulacion">
+          <label for="otra_titulacion_detalle">Especifica la titulación equivalente / homologada *</label>
+          <input type="text" id="otra_titulacion_detalle" name="otra_titulacion_detalle" />
+        </div>
+
+        <div>
+          <label for="centro_expedicion">Centro de expedición del título *</label>
+          <input type="text" id="centro_expedicion" name="centro_expedicion" required />
+        </div>
+
+        <div>
+          <label for="anio_titulo">Año del título *</label>
+          <input type="number" id="anio_titulo" name="anio_titulo" min="1950" max="2026" required />
+        </div>
+
+        <div>
+          <label for="situacion_profesional">Situación profesional actual en Canarias *</label>
+          <select id="situacion_profesional" name="situacion_profesional" required>
+            <option value="">Selecciona una opción...</option>
+            <option value="CUENTA_AJENA">Ejerciente por cuenta ajena (Clínica / Centro)</option>
+            <option value="AUTONOMO">Ejerciente por cuenta propia / Autónomo/a</option>
+            <option value="SCS_ADMIN">Ejerciente en el Servicio Canario de la Salud / Admin. Pública</option>
+            <option value="OTRA">Otra situación vinculada al ejercicio en Canarias</option>
+          </select>
+        </div>
+
+        <div>
+          <label for="detalle_situacion">Clínica / Centro o detalle (si procede)</label>
+          <input type="text" id="detalle_situacion" name="detalle_situacion" />
+        </div>
+
+        <div class="full">
+          <label>Isla(s) donde ejerce habitualmente * (marca al menos una)</label>
+          <div class="options-grid" id="islas_ejercicio_group">
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="1" /> Gran Canaria</label>
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="2" /> Tenerife</label>
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="3" /> Lanzarote</label>
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="4" /> Fuerteventura</label>
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="5" /> La Palma</label>
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="6" /> La Gomera</label>
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="7" /> El Hierro</label>
+            <label class="option-item"><input type="checkbox" name="islas_ejercicio" value="8" /> La Graciosa</label>
+          </div>
+        </div>
+
+        <div class="full">
+          <label>¿Constaba inscrito/a en el Censo Definitivo publicado en el BOC n.º 217 de 2015? *</label>
+          <div class="radio-row">
+            <label class="option-item"><input type="radio" name="inscrito_censo_2015" value="SI" required /> Sí</label>
+            <label class="option-item"><input type="radio" name="inscrito_censo_2015" value="NO" /> No</label>
+            <label class="option-item"><input type="radio" name="inscrito_censo_2015" value="NO_LO_SE" /> No lo sé</label>
+          </div>
+        </div>
+      </div>
+
+      <!-- APARTADO 4 -->
+      <h2>4. Documentación que se adjunta (solo PDF)</h2>
+
+      <div class="file-box">
+        <label for="archivo_dni">1. Copia del DNI / NIE en vigor (Obligatorio) *</label>
+        <input type="file" id="archivo_dni" name="archivo_dni" accept=".pdf,application/pdf" required />
+      </div>
+
+      <div class="file-box">
+        <label for="archivo_titulo">2. Copia del Título Oficial de Higienista Bucodental</label>
+        <input type="file" id="archivo_titulo" name="archivo_titulo" accept=".pdf,application/pdf" />
+        <div class="hint">Obligatorio salvo que no dispongas de título oficial y subas el documento del punto 3.</div>
+      </div>
+
+      <div class="file-box">
+        <label for="archivo_acreditacion">3. Documento acreditativo del ejercicio profesional en Canarias</label>
+        <input type="file" id="archivo_acreditacion" name="archivo_acreditacion" accept=".pdf,application/pdf" />
+        <div class="hint">Opcional si ya adjuntas el título oficial; obligatorio si dejas el punto 2 vacío.</div>
+      </div>
+
+      <button type="submit" id="btnEnviar">Enviar adhesión</button>
+      <div id="mensaje"></div>
+    </form>
+  </div>
+
+  <script>
+    const form = document.getElementById("formAdhesion");
+    const tipoTitulacion = document.getElementById("tipo_titulacion");
+    const campoOtra = document.getElementById("campo_otra_titulacion");
+    const inputOtra = document.getElementById("otra_titulacion_detalle");
+    const mensaje = document.getElementById("mensaje");
+    const btnEnviar = document.getElementById("btnEnviar");
+
+    // Muestra u oculta el campo de texto cuando se elige "Otra titulación"
+    tipoTitulacion.addEventListener("change", () => {
+      const esOtra = tipoTitulacion.value === "OTRA";
+      campoOtra.classList.toggle("hidden", !esOtra);
+      inputOtra.required = esOtra;
+      if (!esOtra) inputOtra.value = "";
+    });
+
+    function mostrarMensaje(texto, tipo) {
+      mensaje.textContent = texto;
+      mensaje.className = tipo;
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      mensaje.className = "";
+      mensaje.style.display = "none";
+
+      // Validar que se marcó al menos una isla de ejercicio
+      const islasMarcadas = form.querySelectorAll('input[name="islas_ejercicio"]:checked');
+      if (islasMarcadas.length === 0) {
+        mostrarMensaje("Selecciona al menos una isla donde ejerces habitualmente.", "error");
+        return;
+      }
+
+      // Validar que se adjuntó Título o Acreditación
+      const tieneTitulo = document.getElementById("archivo_titulo").files.length > 0;
+      const tieneAcred = document.getElementById("archivo_acreditacion").files.length > 0;
+      if (!tieneTitulo && !tieneAcred) {
+        mostrarMensaje("Debes adjuntar el Título Oficial o el Documento Acreditativo del ejercicio.", "error");
+        return;
+      }
+
+      btnEnviar.disabled = true;
+      btnEnviar.textContent = "Subiendo documentación y guardando...";
+
+      try {
+        const formData = new FormData(form);
+        const resp = await fetch("/enviar-adhesion", {
+          method: "POST",
+          body: formData,
+        });
+        const data = await resp.json();
+
+        if (!resp.ok) {
+          mostrarMensaje(data.detail || "No se pudo registrar la adhesión.", "error");
+        } else {
+          mostrarMensaje(
+            `¡Listo! Adhesión registrada (ID ${data.id_profesional}). Carpeta creada en Drive: "${data.carpeta_creada}".`,
+            "ok"
+          );
+          form.reset();
+          campoOtra.classList.add("hidden");
+        }
+      } catch (err) {
+        mostrarMensaje("Error de conexión con el servidor.", "error");
+      } finally {
+        btnEnviar.disabled = false;
+        btnEnviar.textContent = "Enviar adhesión";
+      }
+    });
+  </script>
+</body>
+</html>

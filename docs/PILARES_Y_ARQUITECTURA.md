@@ -1,0 +1,73 @@
+# Pilares del Proyecto y Arquitectura
+
+Este documento define las decisiones técnicas fundamentales, la arquitectura del sistema y el esquema de base de datos.
+
+---
+
+## 1. Pilares Arquitectónicos (Arquitectura Híbrida)
+
+1. **Frontend Público — Tally (plan gratuito):**
+   - Recoge las respuestas y los archivos PDF del solicitante.
+   - Envía los datos al backend mediante **Webhook (`POST` JSON)** firmado con cabecera `Tally-Signature`.
+   - *Decisión:* Se descartó mantener `index.html` propio para evitar costes de mantenimiento de UI, validaciones visuales y hosting de formularios públicos.
+
+2. **Backend — Python 3.14 + FastAPI + Uvicorn:**
+   - Carpeta local: `D:\01_Projects\web_adhesion\`
+   - Entorno virtual: `venv`
+   - Archivo principal: `main.py`
+   - Dependencias actuales: `fastapi`, `uvicorn`, `python-multipart`, `psycopg2-binary`, `google-api-python-client`, `google-auth-httplib2`, `google-auth-oauthlib`.
+   - Pendiente de añadir: `httpx` (para descargar los PDFs desde las URLs temporales enviadas por Tally).
+
+3. **Almacenamiento Documental — Google Drive API (OAuth 2.0):**
+   - Carpeta raíz en Drive (ID): `1t8ex3UXH58bM5Z_RgUHpJyb765IbhkFH`
+   - Scope: `https://www.googleapis.com/auth/drive.file`
+   - Estructura automática por solicitante:
+     - Subcarpeta: `Nombre Apellidos - DNI`
+     - Archivos renombrados: `DNI_{dni}.pdf`, `TITULO_{dni}.pdf`, `ACREDITACION_{dni}.pdf`
+   - En base de datos se guarda el `webViewLink` devuelto por Drive.
+5. **`errores_webhook`** (auditoría de fallos en segundo plano):
+   - `id_error` (PK), `submission_id`, `dni_nie`, `email`, `motivo`, `payload_json` (`JSONB`), `fecha_error`.
+
+4. **Base de Datos — PostgreSQL:**
+   - Local: BD `adhesion_higienistas` en `localhost:5432` (gestionada con pgAdmin 4 y accesible para agentes vía MCP `postgres-adhesion`).
+   - Producción (elegida): **Neon** (plan Free) inicializada con `schema.sql` y conectada mediante `DATABASE_URL`.
+   - Hosting Backend (elegido): **Google Cloud Run** (capa gratuita, empaquetado con `Dockerfile`, credenciales OAuth inyectadas vía `GOOGLE_TOKEN_JSON` y health check en `GET /health`).
+
+5. **Herramientas de Desarrollo (MCP):**
+   - Configurados en `C:\Users\Charlie\.gemini\config\mcp_config.json`:
+     - **`postgres-adhesion`:** **DBHub** (`@bytebase/dbhub@latest` vía `npx.cmd` nativo en Windows, sin Docker ni WSL). Expone `execute_sql` (lectura y escritura) y `search_objects` sobre `adhesion_higienistas`.
+     - **`tally`:** Servidor MCP oficial de Tally (`https://api.tally.so/mcp`, transporte Streamable HTTP autenticado con API Key en `mcp_config.json`) para gestionar formularios, envíos y webhooks directamente.
+
+---
+
+## 2. Esquema de Base de Datos (PostgreSQL)
+
+### Tipos ENUM
+- `tipo_titulacion_enum`: `'TS_LOGSE_LOE'`, `'TE_FP2'`, `'OTRA'`
+- `situacion_profesional_enum`: `'CUENTA_AJENA'`, `'AUTONOMO'`, `'SCS_ADMIN'`, `'OTRA'`
+- `censo_2015_enum`: `'SI'`, `'NO'`, `'NO_LO_SE'`
+
+### Tablas
+1. **`isla`** (catálogo precargado, `id_isla` 1..8):
+   - `1`: Gran Canaria · `2`: Tenerife · `3`: Lanzarote · `4`: Fuerteventura · `5`: La Palma · `6`: La Gomera · `7`: El Hierro · `8`: La Graciosa.
+2. **`profesional`** (Apartados 1 y 2):
+   - `id_profesional` (PK), `dni_nie` (`UNIQUE`), `nombre_apellidos`, `fecha_nacimiento` (`DATE`), `domicilio_notificaciones`, `codigo_postal`, `localidad`, `id_isla_residencia` (FK -> `isla`), `telefono`, `email` (`UNIQUE`).
+   - `tipo_titulacion`, `otra_titulacion_detalle` (obligatorio si `tipo_titulacion = 'OTRA'` vía `chk_otra_titulacion`), `centro_expedicion`, `anio_titulo` (`CHECK 1950..año actual`), `situacion_profesional`, `detalle_situacion`, `inscrito_censo_2015`, `fecha_registro`.
+3. **`profesional_isla_ejercicio`** (N:M):
+   - PK compuesta (`id_profesional`, `id_isla`).
+4. **`documentacion_adjunta`** (1:1 con `profesional`):
+   - `id_profesional` (PK, FK).
+   - `dni_nombre_archivo`, `dni_ruta_archivo` (`NOT NULL`).
+   - `titulo_nombre_archivo`, `titulo_ruta_archivo` (nullable).
+   - `acreditacion_nombre_archivo`, `acreditacion_ruta_archivo` (nullable).
+   - Restricciones `CHECK`:
+     - `chk_titulo_o_acreditacion`: al menos `titulo_ruta_archivo` o `acreditacion_ruta_archivo` debe ser no nulo.
+     - `chk_titulo_completo` y `chk_acreditacion_completa`: evitan guardar nombre sin ruta o viceversa.
+
+---
+
+## 3. Registro de Decisiones Técnicas (ADR)
+- **FastAPI + Pydantic v2 en Python 3.14:** Usar siempre `Annotated[tipo, Form()/File()]` en lugar de `Optional[...] = File(None)` para evitar `PydanticUserError`.
+- **MCP en Windows:** Se eligió `@bytebase/dbhub` nativo vía `npx.cmd` porque `crystaldba/postgres-mcp` requiere `pglast==7.2.0` (sin wheel compatible en Windows nativo) y se prefirió no depender de Docker Desktop.
+- **Webhook asíncrono (Tally):** El futuro endpoint `POST /webhook-tally` debe responder `200 OK` de inmediato y procesar la descarga/subida a Drive + inserción en PostgreSQL dentro de `BackgroundTasks` para evitar timeouts de Tally.
+- **Secretos:** Actualmente `DB_CONFIG` en `main.py` contiene credenciales locales de desarrollo; antes de pasar a repositorio remoto o producción debe migrarse a variables de entorno (`.env` excluido de Git) y jamás subir `credentials.json` ni `token.json`.

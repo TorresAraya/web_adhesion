@@ -1,0 +1,58 @@
+# Progreso y Hoja de Ruta
+
+Última actualización: **2026-12-02**
+
+---
+
+## Estado Actual
+- **Fase activa:** Fases 1, 2 y 3 completadas -> listo para iniciar **Fase 4 (Paso a Producción 24/7)**.
+- **Backend actual (`main.py`):** Tiene operativo `POST /webhook-tally` (con soporte `Tally-Signature`, `BackgroundTasks`, descarga de PDFs con `httpx`, subida a Google Drive e inserción en PostgreSQL), probado de extremo a extremo con un envío real de Tally.
+- **Base de datos local (`adhesion_higienistas`):** Operativa en `localhost:5432` y conectada por MCP (`postgres-adhesion`). Contiene 3 registros de prueba (`id_profesional = 1, 2, 3`).
+
+---
+
+## Hoja de Ruta por Fases
+
+### Fase 1: Base Local y Verificación (Completada)
+- [x] Esquema PostgreSQL creado (4 tablas, 3 ENUMs, restricciones `CHECK` y `UNIQUE`).
+- [x] Proyecto Google Cloud OAuth configurado (`credentials.json` y `token.json` generados, subida a Drive operativa).
+- [x] Backend FastAPI inicial en `main.py` con sintaxis `Annotated` compatible con Python 3.14 / Pydantic v2.
+- [x] Servidor MCP `postgres-adhesion` (`@bytebase/dbhub`) configurado en Antigravity y verificado.
+- [x] Prueba end-to-end del endpoint `POST /enviar-adhesion` (creación de carpeta en Drive + inserción verificada en las 3 tablas de PostgreSQL).
+
+### Fase 2: Integración con Tally (En curso)
+- [x] Importar formulario en Tally (borrador `8NQxbz`).
+- [x] Restringir los 3 campos de subida de archivo en Tally exclusivamente a `.pdf` (y configurar idioma `es`, `Año del título` `1950-2026`, y `Clínica / Centro o detalle` opcional).
+- [x] Configurar las reglas de lógica condicional en Tally:
+  1. Si `Titulación habilitante` = *"Otra titulación oficial equivalente / homologada"* -> mostrar y exigir `Especifica la titulación equivalente / homologada`.
+  2. Si `¿Dispones de Título Oficial de Higienista Bucodental?` = *"Sí"* -> mostrar y exigir `Copia del Título Oficial`; si *"No"* -> exigir `Documento acreditativo del ejercicio profesional`.
+- [x] Instalar `httpx` en el `venv`.
+- [x] Implementar `POST /webhook-tally` en `main.py`:
+  - Verificación criptográfica de cabecera `Tally-Signature` con `TALLY_SIGNING_SECRET`.
+  - Respuesta inmediata `200 OK` + procesamiento en `BackgroundTasks`.
+  - Mapeo de campos de Tally (`DROPDOWN`, `MULTIPLE_CHOICE`, `CHECKBOXES`) a IDs de `isla` y ENUMs de PostgreSQL.
+  - Descarga de PDFs desde URLs de Tally -> creación de subcarpeta en Drive -> inserción en PostgreSQL.
+
+### Fase 3: Prueba End-to-End con Tally en Local (Completada)
+- [x] Exponer `http://localhost:8000` temporalmente con Cloudflare Tunnel (`cloudflared`).
+- [x] Configurar el Webhook en Tally (`8NQxbz`) apuntando a `<url-tunel>/webhook-tally`.
+- [x] Realizar envío real desde Tally y verificar carpeta en Drive + filas en PostgreSQL vía MCP (`q5yQxW2` -> `id_profesional = 3`, carpeta `AAAA - AAAAA547`).
+
+### Fase 4: Paso a Producción (24/7 — Neon + Google Cloud Run)
+- [x] Migrar configuración sensible (`DATABASE_URL`, `TALLY_SIGNING_SECRET`, `CARPETA_DRIVE_ID`, `GOOGLE_TOKEN_JSON`) a variables de entorno y crear `.gitignore`, `.dockerignore`, `.env.example`, `requirements.txt` y `Dockerfile`.
+- [x] Crear tabla `errores_webhook` en local, generar `schema.sql` completo para Neon y añadir `GET /health` + registro automático de errores en `main.py`.
+- [x] Crear BD en **Neon** y ejecutar `schema.sql`.
+- [x] Pasar la app de Google Cloud OAuth de *Pruebas* a *Producción* (con scope `drive.file`) para que el `refresh_token` no caduque cada 7 días.
+- [ ] Desplegar FastAPI en **Google Cloud Run** con las 4 variables de entorno (`DATABASE_URL`, `TALLY_SIGNING_SECRET`, `CARPETA_DRIVE_ID`, `GOOGLE_TOKEN_JSON`).
+- [ ] Actualizar el webhook de Tally (`mRLLyK`) a `https://<tu-servicio>.run.app/webhook-tally` con `TALLY_SIGNING_SECRET` y hacer prueba final en producción.
+
+---
+
+## Bitácora de Sesiones
+- **2026-12-01 / 2026-12-02:**
+  - Configurado MCP `postgres-adhesion` con `@bytebase/dbhub` nativo en Windows.
+  - Ejecutada prueba end-to-end sobre `POST /enviar-adhesion` (`id_profesional = 2`, carpeta `Laura Santana Morales - 78451236M` en Drive y verificación de inserción vía MCP).
+  - Creada la estructura de documentación persistente (`docs/OBJETIVOS.md`, `docs/PILARES_Y_ARQUITECTURA.md`, `docs/PROGRESO.md`) y reglas obligatorias en `AGENTS.md`.
+  - Añadido el servidor MCP oficial de Tally (`https://api.tally.so/mcp`, API Key) en `mcp_config.json`.
+  - Auditado y configurado el borrador `8NQxbz` en Tally vía MCP: filtro `.pdf` en los 3 `FILE_UPLOAD`, rango `1950-2026` en `Año del título`, `Clínica / Centro o detalle` opcional, idioma `es` y las 3 reglas de lógica condicional.
+  - Implementado `POST /webhook-tally` en `main.py`, instalado `cloudflared`, creado el webhook `mRLLyK` en Tally y completada la prueba End-to-End real (`q5yQxW2` -> carpeta `AAAA - AAAAA547` en Drive + `id_profesional = 3` en PostgreSQL).

@@ -1,0 +1,15 @@
+# Entorno virtual y caché Python
+venv/
+__pycache__/
+*.py[cod]
+
+# Secretos y credenciales (NUNCA subir al repositorio)
+.env
+.env.*
+!.env.example
+credentials.json
+token.json
+
+# Archivos temporales y del sistema
+.DS_Store
+Thumbs.db
