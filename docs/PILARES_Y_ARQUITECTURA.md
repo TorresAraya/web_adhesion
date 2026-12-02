@@ -31,11 +31,12 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
 4. **Base de Datos — PostgreSQL:**
    - Local: BD `adhesion_higienistas` en `localhost:5432` (gestionada con pgAdmin 4 y accesible para agentes vía MCP `postgres-adhesion`).
    - Producción (elegida): **Neon** (plan Free) inicializada con `schema.sql` y conectada mediante `DATABASE_URL`.
-   - Hosting Backend (elegido): **Google Cloud Run** (capa gratuita, empaquetado con `Dockerfile`, credenciales OAuth inyectadas vía `GOOGLE_TOKEN_JSON` y health check en `GET /health`).
+   - Hosting Backend (producción activa): **Google Cloud Run** (`https://adhesion-chbc-461941631795.europe-west1.run.app`, región `europe-west1`, conectado a GitHub `TorresAraya/web_adhesion`, empaquetado con `Dockerfile`, credenciales OAuth inyectadas vía `GOOGLE_TOKEN_JSON`, firma `Tally-Signature` activa y health check en `GET /health`).
 
 5. **Herramientas de Desarrollo (MCP):**
    - Configurados en `C:\Users\Charlie\.gemini\config\mcp_config.json`:
-     - **`postgres-adhesion`:** **DBHub** (`@bytebase/dbhub@latest` vía `npx.cmd` nativo en Windows, sin Docker ni WSL). Expone `execute_sql` (lectura y escritura) y `search_objects` sobre `adhesion_higienistas`.
+     - **`postgres-adhesion`:** **DBHub** (`@bytebase/dbhub@latest` vía `npx.cmd` nativo en Windows, sin Docker ni WSL). Expone `execute_sql` (lectura y escritura) y `search_objects` sobre la BD local `adhesion_higienistas`.
+     - **`postgres-neon`:** **DBHub** en **modo solo lectura (`readonly = true` vía `dbhub-neon.toml`)** conectado a la BD de producción en **Neon**.
      - **`tally`:** Servidor MCP oficial de Tally (`https://api.tally.so/mcp`, transporte Streamable HTTP autenticado con API Key en `mcp_config.json`) para gestionar formularios, envíos y webhooks directamente.
 
 ---
@@ -69,5 +70,5 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
 ## 3. Registro de Decisiones Técnicas (ADR)
 - **FastAPI + Pydantic v2 en Python 3.14:** Usar siempre `Annotated[tipo, Form()/File()]` en lugar de `Optional[...] = File(None)` para evitar `PydanticUserError`.
 - **MCP en Windows:** Se eligió `@bytebase/dbhub` nativo vía `npx.cmd` porque `crystaldba/postgres-mcp` requiere `pglast==7.2.0` (sin wheel compatible en Windows nativo) y se prefirió no depender de Docker Desktop.
-- **Webhook asíncrono (Tally):** El futuro endpoint `POST /webhook-tally` debe responder `200 OK` de inmediato y procesar la descarga/subida a Drive + inserción en PostgreSQL dentro de `BackgroundTasks` para evitar timeouts de Tally.
+- **Procesamiento en Cloud Run (Tally):** En Cloud Run con facturación *Basada en solicitudes*, la CPU se congela al enviar la respuesta HTTP. Por ello `POST /webhook-tally` ejecuta `procesar_envio_tally` dentro de `run_in_threadpool` antes de devolver `200 OK` (~5 s frente a los 30 s de timeout de Tally), garantizando que Drive y Neon completen siempre la operación.
 - **Secretos:** Actualmente `DB_CONFIG` en `main.py` contiene credenciales locales de desarrollo; antes de pasar a repositorio remoto o producción debe migrarse a variables de entorno (`.env` excluido de Git) y jamás subir `credentials.json` ni `token.json`.

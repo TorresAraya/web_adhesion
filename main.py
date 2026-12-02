@@ -9,6 +9,7 @@ import re
 from typing import Annotated, Any, List
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 import psycopg2
@@ -52,10 +53,10 @@ _cargar_env_local()
 # ============================================================================
 # CONFIGURACIÓN (100% por variables de entorno en producción)
 # ============================================================================
-CARPETA_DRIVE_ID = os.getenv("CARPETA_DRIVE_ID", "1t8ex3UXH58bM5Z_RgUHpJyb765IbhkFH")
-TALLY_SIGNING_SECRET = os.getenv("TALLY_SIGNING_SECRET", "")
-DATABASE_URL = os.getenv("DATABASE_URL", "")
-GOOGLE_TOKEN_JSON = os.getenv("GOOGLE_TOKEN_JSON", "")
+CARPETA_DRIVE_ID = os.getenv("CARPETA_DRIVE_ID", "1t8ex3UXH58bM5Z_RgUHpJyb765IbhkFH").strip()
+TALLY_SIGNING_SECRET = os.getenv("TALLY_SIGNING_SECRET", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+GOOGLE_TOKEN_JSON = os.getenv("GOOGLE_TOKEN_JSON", "").strip()
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
@@ -703,7 +704,7 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
 
 
 @app.post("/webhook-tally")
-async def webhook_tally(request: Request, background_tasks: BackgroundTasks):
+async def webhook_tally(request: Request):
     raw_body = await request.body()
     firma = request.headers.get("tally-signature")
 
@@ -716,6 +717,8 @@ async def webhook_tally(request: Request, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=400, detail="Payload JSON inválido.")
 
     if payload.get("eventType") == "FORM_RESPONSE":
-        background_tasks.add_task(procesar_envio_tally, payload)
+        # En Cloud Run con facturación basada en solicitudes, la CPU se congela al responder.
+        # Ejecutar en threadpool antes del 200 OK garantiza que Drive + Neon terminen (~5s).
+        await run_in_threadpool(procesar_envio_tally, payload)
 
-    return {"estado": "ok", "mensaje": "Webhook recibido"}
+    return {"estado": "ok", "mensaje": "Webhook procesado"}
