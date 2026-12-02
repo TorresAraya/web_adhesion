@@ -32,6 +32,9 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - Local: BD `adhesion_higienistas` en `localhost:5432` (gestionada con pgAdmin 4 y accesible para agentes vía MCP `postgres-adhesion`).
    - Producción (elegida): **Neon** (plan Free) inicializada con `schema.sql` y conectada mediante `DATABASE_URL`.
    - Hosting Backend (producción activa): **Google Cloud Run** (`https://adhesion-chbc-461941631795.europe-west1.run.app`, región `europe-west1`, conectado a GitHub `TorresAraya/web_adhesion`, empaquetado con `Dockerfile`, credenciales OAuth inyectadas vía `GOOGLE_TOKEN_JSON`, firma `Tally-Signature` activa y health check en `GET /health`).
+   - **Lectura sencilla y reportes diarios:**
+     - **Google Sheets** (`GOOGLE_SHEET_ID`, creado por la app bajo el mismo scope `drive.file`): se sincroniza automáticamente con Neon tras cada adhesión y en el resumen diario (compartible en modo *Lector*).
+     - **Resumen diario por correo** (`POST /enviar-resumen-diario`, protegido con `X-Cron-Secret`): disparado por **Google Cloud Scheduler** y enviado vía Gmail SMTP SSL (`SMTP_USER`, `SMTP_APP_PASSWORD`, `RESUMEN_EMAILS`).
 
 5. **Herramientas de Desarrollo (MCP):**
    - Configurados en `C:\Users\Charlie\.gemini\config\mcp_config.json`:

@@ -5,9 +5,9 @@
 ---
 
 ## Estado Actual
-- **Fase activa:** Fases 1, 2 y 3 completadas -> listo para iniciar **Fase 4 (Paso a Producción 24/7)**.
-- **Backend actual (`main.py`):** Tiene operativo `POST /webhook-tally` (con soporte `Tally-Signature`, `BackgroundTasks`, descarga de PDFs con `httpx`, subida a Google Drive e inserción en PostgreSQL), probado de extremo a extremo con un envío real de Tally.
-- **Base de datos local (`adhesion_higienistas`):** Operativa en `localhost:5432` y conectada por MCP (`postgres-adhesion`). Contiene 3 registros de prueba (`id_profesional = 1, 2, 3`).
+- **Fase activa:** **Proyecto en producción 24/7 verificado** (Fases 1, 2, 3 y 4 completadas).
+- **Backend en producción:** `https://adhesion-chbc-461941631795.europe-west1.run.app` (`GET /health` y `POST /webhook-tally` con `Tally-Signature` y `run_in_threadpool` verificados).
+- **Base de datos:** Neon (producción, conectada por MCP `postgres-neon` en modo solo lectura) y PostgreSQL local (`adhesion_higienistas`, conectado por MCP `postgres-adhesion`).
 
 ---
 
@@ -43,8 +43,14 @@
 - [x] Crear tabla `errores_webhook` en local, generar `schema.sql` completo para Neon y añadir `GET /health` + registro automático de errores en `main.py`.
 - [x] Crear BD en **Neon** y ejecutar `schema.sql`.
 - [x] Pasar la app de Google Cloud OAuth de *Pruebas* a *Producción* (con scope `drive.file`) para que el `refresh_token` no caduque cada 7 días.
-- [ ] Desplegar FastAPI en **Google Cloud Run** con las 4 variables de entorno (`DATABASE_URL`, `TALLY_SIGNING_SECRET`, `CARPETA_DRIVE_ID`, `GOOGLE_TOKEN_JSON`).
-- [ ] Actualizar el webhook de Tally (`mRLLyK`) a `https://<tu-servicio>.run.app/webhook-tally` con `TALLY_SIGNING_SECRET` y hacer prueba final en producción.
+- [x] Desplegar FastAPI en **Google Cloud Run** (`https://adhesion-chbc-461941631795.europe-west1.run.app`, `europe-west1`) con las 4 variables de entorno (`DATABASE_URL`, `TALLY_SIGNING_SECRET`, `CARPETA_DRIVE_ID`, `GOOGLE_TOKEN_JSON`).
+- [x] Actualizar el webhook de Tally (`mRLLyK`) a `https://adhesion-chbc-461941631795.europe-west1.run.app/webhook-tally` con `TALLY_SIGNING_SECRET`.
+- [x] Realizar envío final de prueba en producción (sin túnel local) y verificar en Neon + Google Drive (`J1y4jvr` -> `id_profesional = 1`, *"Yoni"*, 0 errores).
+
+### Fase 5: Reporte Diario por Correo y Google Sheets (En curso)
+- [x] Implementar sincronización automática a Google Sheets (`GOOGLE_SHEET_ID`) y endpoint protegido `POST /enviar-resumen-diario` (Gmail SMTP + `X-Cron-Secret`) en `main.py`.
+- [ ] Habilitar Google Sheets API y crear el Sheet inicial `Adhesiones CHBC (Solo Lectura)` con nuestra app (mismo scope `drive.file`).
+- [ ] Añadir las variables (`GOOGLE_SHEET_ID`, `CRON_SECRET`, `SMTP_USER`, `SMTP_APP_PASSWORD`, `RESUMEN_EMAILS`) en Cloud Run y crear el trabajo diario en Google Cloud Scheduler.
 
 ---
 
@@ -56,3 +62,4 @@
   - Añadido el servidor MCP oficial de Tally (`https://api.tally.so/mcp`, API Key) en `mcp_config.json`.
   - Auditado y configurado el borrador `8NQxbz` en Tally vía MCP: filtro `.pdf` en los 3 `FILE_UPLOAD`, rango `1950-2026` en `Año del título`, `Clínica / Centro o detalle` opcional, idioma `es` y las 3 reglas de lógica condicional.
   - Implementado `POST /webhook-tally` en `main.py`, instalado `cloudflared`, creado el webhook `mRLLyK` en Tally y completada la prueba End-to-End real (`q5yQxW2` -> carpeta `AAAA - AAAAA547` en Drive + `id_profesional = 3` en PostgreSQL).
+  - Desplegado en producción 24/7: **Neon** (`schema.sql`), **Google Cloud OAuth** en Producción (nuevo `token.json`), **Google Cloud Run** (`https://adhesion-chbc-461941631795.europe-west1.run.app`), webhook Tally actualizado con `Tally-Signature` y configurado MCP `postgres-neon` en modo solo lectura.

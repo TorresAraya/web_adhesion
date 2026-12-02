@@ -1,11 +1,14 @@
 import base64
+from email.message import EmailMessage
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
 import os
 import re
+import smtplib
 from typing import Annotated, Any, List
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -57,6 +60,11 @@ CARPETA_DRIVE_ID = os.getenv("CARPETA_DRIVE_ID", "1t8ex3UXH58bM5Z_RgUHpJyb765Ibh
 TALLY_SIGNING_SECRET = os.getenv("TALLY_SIGNING_SECRET", "").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 GOOGLE_TOKEN_JSON = os.getenv("GOOGLE_TOKEN_JSON", "").strip()
+GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "").strip()
+CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").strip()
+RESUMEN_EMAILS = os.getenv("RESUMEN_EMAILS", "").strip()
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
@@ -81,9 +89,9 @@ def conectar_bd():
 
 
 # ============================================================================
-# FUNCIONES DE GOOGLE DRIVE
+# FUNCIONES DE GOOGLE DRIVE Y GOOGLE SHEETS
 # ============================================================================
-def obtener_servicio_drive():
+def obtener_credenciales_google():
     creds = None
     if GOOGLE_TOKEN_JSON:
         info = json.loads(GOOGLE_TOKEN_JSON)
@@ -103,7 +111,15 @@ def obtener_servicio_drive():
             with open("token.json", "w", encoding="utf-8") as token:
                 token.write(creds.to_json())
 
-    return build("drive", "v3", credentials=creds)
+    return creds
+
+
+def obtener_servicio_drive():
+    return build("drive", "v3", credentials=obtener_credenciales_google())
+
+
+def obtener_servicio_sheets():
+    return build("sheets", "v4", credentials=obtener_credenciales_google())
 
 
 def crear_carpeta_persona(servicio, nombre_apellidos: str, dni_nie: str) -> str:
@@ -685,6 +701,11 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
             nombre_limpio,
             dni_limpio,
         )
+        if GOOGLE_SHEET_ID:
+            try:
+                sincronizar_google_sheets()
+            except Exception:
+                logger.exception("No se pudo sincronizar Google Sheets tras el envío %s", submission_id)
     except Exception as e:
         if conn:
             conn.rollback()
@@ -722,3 +743,303 @@ async def webhook_tally(request: Request):
         await run_in_threadpool(procesar_envio_tally, payload)
 
     return {"estado": "ok", "mensaje": "Webhook procesado"}
+
+
+# ============================================================================
+# SINCRONIZACIÓN A GOOGLE SHEETS (SOLO LECTURA) Y RESUMEN DIARIO POR CORREO
+# ============================================================================
+def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
+    """Vuelca el listado completo de adhesiones desde PostgreSQL a la pestaña 'Adhesiones'."""
+    target_sheet_id = (sheet_id or GOOGLE_SHEET_ID).strip()
+    if not target_sheet_id:
+        logger.warning("GOOGLE_SHEET_ID no configurado; omitiendo sincronización de Sheets.")
+        return 0
+
+    conn = None
+    cur = None
+    try:
+        conn = conectar_bd()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT
+                p.id_profesional,
+                TO_CHAR(p.fecha_registro AT TIME ZONE 'Atlantic/Canary', 'YYYY-MM-DD HH24:MI'),
+                p.dni_nie,
+                p.nombre_apellidos,
+                TO_CHAR(p.fecha_nacimiento, 'YYYY-MM-DD'),
+                p.telefono,
+                p.email,
+                p.domicilio_notificaciones,
+                p.codigo_postal,
+                p.localidad,
+                ir.nombre AS isla_residencia,
+                p.tipo_titulacion::text,
+                COALESCE(p.otra_titulacion_detalle, ''),
+                p.centro_expedicion,
+                p.anio_titulo,
+                p.situacion_profesional::text,
+                COALESCE(p.detalle_situacion, ''),
+                COALESCE((
+                    SELECT STRING_AGG(ie.nombre, ', ' ORDER BY ie.id_isla)
+                    FROM profesional_isla_ejercicio pie
+                    JOIN isla ie ON ie.id_isla = pie.id_isla
+                    WHERE pie.id_profesional = p.id_profesional
+                ), '') AS islas_ejercicio,
+                p.inscrito_censo_2015::text,
+                COALESCE(d.dni_ruta_archivo, ''),
+                COALESCE(d.titulo_ruta_archivo, ''),
+                COALESCE(d.acreditacion_ruta_archivo, '')
+            FROM profesional p
+            JOIN isla ir ON ir.id_isla = p.id_isla_residencia
+            LEFT JOIN documentacion_adjunta d ON d.id_profesional = p.id_profesional
+            ORDER BY p.id_profesional ASC;
+            """
+        )
+        filas_bd = cur.fetchall()
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+    cabecera = [
+        "ID",
+        "Fecha registro (Canarias)",
+        "DNI / NIE",
+        "Nombre y Apellidos",
+        "Fecha nacimiento",
+        "Teléfono",
+        "Email",
+        "Domicilio",
+        "CP",
+        "Localidad",
+        "Isla residencia",
+        "Titulación",
+        "Detalle otra titulación",
+        "Centro expedición",
+        "Año título",
+        "Situación profesional",
+        "Clínica / Centro",
+        "Islas de ejercicio",
+        "Censo 2015",
+        "PDF DNI (Drive)",
+        "PDF Título (Drive)",
+        "PDF Acreditación (Drive)",
+    ]
+    valores = [cabecera] + [[str(c) if c is not None else "" for c in fila] for fila in filas_bd]
+
+    sheets = obtener_servicio_sheets()
+    sheets.spreadsheets().values().clear(
+        spreadsheetId=target_sheet_id,
+        range="Adhesiones!A:Z",
+        body={},
+    ).execute()
+    sheets.spreadsheets().values().update(
+        spreadsheetId=target_sheet_id,
+        range="Adhesiones!A1",
+        valueInputOption="USER_ENTERED",
+        body={"values": valores},
+    ).execute()
+    logger.info("Google Sheet %s sincronizado con %d adhesiones.", target_sheet_id, len(filas_bd))
+    return len(filas_bd)
+
+
+def obtener_datos_resumen() -> dict[str, Any]:
+    conn = None
+    cur = None
+    try:
+        conn = conectar_bd()
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM profesional;")
+        total_prof = cur.fetchone()[0]
+
+        cur.execute(
+            """
+            SELECT p.id_profesional, p.nombre_apellidos, p.dni_nie, i.nombre,
+                   p.tipo_titulacion::text,
+                   TO_CHAR(p.fecha_registro AT TIME ZONE 'Atlantic/Canary', 'YYYY-MM-DD HH24:MI')
+            FROM profesional p
+            JOIN isla i ON i.id_isla = p.id_isla_residencia
+            WHERE p.fecha_registro >= NOW() - INTERVAL '24 hours'
+            ORDER BY p.fecha_registro DESC;
+            """
+        )
+        nuevos_24h = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT i.nombre, COUNT(p.id_profesional) AS total
+            FROM isla i
+            LEFT JOIN profesional p ON p.id_isla_residencia = i.id_isla
+            GROUP BY i.id_isla, i.nombre
+            ORDER BY total DESC, i.id_isla ASC;
+            """
+        )
+        por_isla = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE fecha_error >= NOW() - INTERVAL '24 hours')
+            FROM errores_webhook;
+            """
+        )
+        total_errores, errores_24h = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT submission_id, COALESCE(dni_nie, '-'), COALESCE(email, '-'), motivo,
+                   TO_CHAR(fecha_error AT TIME ZONE 'Atlantic/Canary', 'YYYY-MM-DD HH24:MI')
+            FROM errores_webhook
+            WHERE fecha_error >= NOW() - INTERVAL '24 hours'
+            ORDER BY fecha_error DESC
+            LIMIT 10;
+            """
+        )
+        lista_errores_24h = cur.fetchall()
+
+        return {
+            "total_prof": total_prof,
+            "nuevos_24h": nuevos_24h,
+            "por_isla": por_isla,
+            "total_errores": total_errores,
+            "errores_24h": errores_24h,
+            "lista_errores_24h": lista_errores_24h,
+        }
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+def construir_resumen_html(datos: dict[str, Any]) -> str:
+    nuevos = datos["nuevos_24h"]
+    if nuevos:
+        filas_nuevos = "".join(
+            f"<tr><td>{r[0]}</td><td>{html.escape(str(r[1]))}</td><td>{html.escape(str(r[2]))}</td>"
+            f"<td>{html.escape(str(r[3]))}</td><td>{html.escape(str(r[4]))}</td><td>{r[5]}</td></tr>"
+            for r in nuevos
+        )
+        bloque_nuevos = (
+            "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;font-size:13px;'>"
+            "<tr style='background:#f2f4f7;'><th>ID</th><th>Nombre</th><th>DNI/NIE</th>"
+            "<th>Isla</th><th>Titulación</th><th>Fecha (Canarias)</th></tr>"
+            f"{filas_nuevos}</table>"
+        )
+    else:
+        bloque_nuevos = "<p>No se han registrado nuevas adhesiones en las últimas 24 horas.</p>"
+
+    filas_islas = "".join(
+        f"<tr><td>{html.escape(str(isla))}</td><td style='text-align:center;'><b>{cnt}</b></td></tr>"
+        for isla, cnt in datos["por_isla"]
+    )
+    bloque_islas = (
+        "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;font-size:13px;'>"
+        "<tr style='background:#f2f4f7;'><th>Isla de residencia</th><th>Total</th></tr>"
+        f"{filas_islas}</table>"
+    )
+
+    if datos["lista_errores_24h"]:
+        filas_err = "".join(
+            f"<tr><td>{html.escape(str(e[0]))}</td><td>{html.escape(str(e[1]))}</td>"
+            f"<td>{html.escape(str(e[2]))}</td><td>{html.escape(str(e[3]))}</td><td>{e[4]}</td></tr>"
+            for e in datos["lista_errores_24h"]
+        )
+        bloque_errores = (
+            f"<p style='color:#b42318;'><b>Atención:</b> {datos['errores_24h']} incidencia(s) en las últimas 24h "
+            f"(acumulado: {datos['total_errores']}).</p>"
+            "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;font-size:13px;'>"
+            "<tr style='background:#fef3f2;'><th>Envío</th><th>DNI</th><th>Email</th><th>Motivo</th><th>Fecha</th></tr>"
+            f"{filas_err}</table>"
+        )
+    else:
+        bloque_errores = (
+            f"<p style='color:#067647;'>Sin incidencias en las últimas 24h "
+            f"(errores históricos acumulados: {datos['total_errores']}).</p>"
+        )
+
+    enlace_sheet = ""
+    if GOOGLE_SHEET_ID:
+        url_sheet = f"https://docs.google.com/spreadsheets/d/{GOOGLE_SHEET_ID}/edit"
+        enlace_sheet = (
+            f"<p style='margin-top:16px;'>"
+            f"<a href='{url_sheet}' style='background:#1a73e8;color:#ffffff;padding:10px 16px;"
+            f"text-decoration:none;border-radius:6px;font-weight:bold;'>"
+            f"Abrir listado completo en Google Sheets</a></p>"
+        )
+
+    return (
+        "<div style='font-family:Arial,sans-serif;color:#1d2939;max-width:720px;'>"
+        "<h2>Resumen Diario — Adhesiones CHBC</h2>"
+        f"<p><b>Total acumulado:</b> {datos['total_prof']} profesional(es) &nbsp;|&nbsp; "
+        f"<b>Nuevas (últimas 24 h):</b> {len(nuevos)}</p>"
+        f"{enlace_sheet}"
+        "<h3>Nuevas adhesiones (últimas 24 h)</h3>"
+        f"{bloque_nuevos}"
+        "<h3>Desglose por isla de residencia</h3>"
+        f"{bloque_islas}"
+        "<h3>Estado del webhook (errores / duplicados)</h3>"
+        f"{bloque_errores}"
+        "</div>"
+    )
+
+
+def ejecutar_resumen_y_correo() -> dict[str, Any]:
+    filas_sheet = 0
+    if GOOGLE_SHEET_ID:
+        try:
+            filas_sheet = sincronizar_google_sheets()
+        except Exception:
+            logger.exception("Error sincronizando Google Sheets durante el resumen diario.")
+
+    datos = obtener_datos_resumen()
+    cuerpo_html = construir_resumen_html(datos)
+
+    destinatarios = [e.strip() for e in RESUMEN_EMAILS.split(",") if e.strip()]
+    if not (SMTP_USER and SMTP_APP_PASSWORD and destinatarios):
+        raise RuntimeError(
+            "Faltan variables de correo (SMTP_USER, SMTP_APP_PASSWORD o RESUMEN_EMAILS)."
+        )
+
+    msg = EmailMessage()
+    msg["Subject"] = (
+        f"[CHBC] Resumen diario adhesiones: {datos['total_prof']} total "
+        f"(+{len(datos['nuevos_24h'])} en 24h)"
+    )
+    msg["From"] = SMTP_USER
+    msg["To"] = ", ".join(destinatarios)
+    msg.set_content(
+        f"Resumen diario CHBC: {datos['total_prof']} adhesiones totales "
+        f"(+{len(datos['nuevos_24h'])} en las últimas 24h). "
+        f"Errores 24h: {datos['errores_24h']}."
+    )
+    msg.add_alternative(cuerpo_html, subtype="html")
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+        smtp.login(SMTP_USER, SMTP_APP_PASSWORD)
+        smtp.send_message(msg)
+
+    logger.info("Resumen diario enviado por correo a %s", destinatarios)
+    return {
+        "estado": "ok",
+        "destinatarios": destinatarios,
+        "total_profesionales": datos["total_prof"],
+        "nuevos_24h": len(datos["nuevos_24h"]),
+        "filas_google_sheets": filas_sheet,
+    }
+
+
+@app.post("/enviar-resumen-diario")
+async def enviar_resumen_diario(request: Request):
+    secret_recibido = (request.headers.get("x-cron-secret") or "").strip()
+    if not CRON_SECRET or not hmac.compare_digest(CRON_SECRET, secret_recibido):
+        raise HTTPException(status_code=401, detail="X-Cron-Secret inválido.")
+
+    try:
+        resultado = await run_in_threadpool(ejecutar_resumen_y_correo)
+        return resultado
+    except Exception as e:
+        logger.exception("Error ejecutando /enviar-resumen-diario")
+        raise HTTPException(status_code=500, detail=f"Error enviando resumen diario: {e}")
