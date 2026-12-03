@@ -66,6 +66,7 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - `dni_nombre_archivo`, `dni_ruta_archivo` (`NOT NULL`).
    - `titulo_nombre_archivo`, `titulo_ruta_archivo` (nullable).
    - `acreditacion_nombre_archivo`, `acreditacion_ruta_archivo` (nullable).
+   - `firma_ruta_archivo` (nullable, enlace de Google Drive a `FIRMA_{dni}.png` dibujada en Tally).
    - Restricciones `CHECK`:
      - `chk_titulo_o_acreditacion`: al menos `titulo_ruta_archivo` o `acreditacion_ruta_archivo` debe ser no nulo.
      - `chk_titulo_completo` y `chk_acreditacion_completa`: evitan guardar nombre sin ruta o viceversa.

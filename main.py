@@ -443,6 +443,8 @@ def extraer_archivo_tally(field: dict[str, Any] | None) -> dict[str, Any] | None
     valor = field.get("value")
     if isinstance(valor, list) and len(valor) > 0 and isinstance(valor[0], dict):
         return valor[0]
+    if isinstance(valor, str) and valor.startswith("http"):
+        return {"url": valor, "name": "firma.png", "mimeType": "image/png"}
     return None
 
 
@@ -649,6 +651,24 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 subcarpeta_id,
             )
 
+        firma_ruta = None
+        archivo_firma = extraer_archivo_tally(
+            por_etiqueta.get("Firma del/de la profesional interesado/a")
+        )
+        if archivo_firma and archivo_firma.get("url"):
+            try:
+                firma_bytes = descargar_pdf_tally(archivo_firma["url"])
+                firma_mime = archivo_firma.get("mimeType") or "image/png"
+                firma_ruta = subir_a_drive(
+                    servicio_drive,
+                    firma_bytes,
+                    f"FIRMA_{dni_limpio}.png",
+                    firma_mime,
+                    subcarpeta_id,
+                )
+            except Exception:
+                logger.exception("No se pudo subir la firma dibujada del envío %s", submission_id)
+
         # 5. Insertar en PostgreSQL
         cur.execute(
             """
@@ -692,8 +712,9 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
             INSERT INTO documentacion_adjunta (
                 id_profesional, dni_nombre_archivo, dni_ruta_archivo,
                 titulo_nombre_archivo, titulo_ruta_archivo,
-                acreditacion_nombre_archivo, acreditacion_ruta_archivo
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s);
+                acreditacion_nombre_archivo, acreditacion_ruta_archivo,
+                firma_ruta_archivo
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
             """,
             (
                 id_prof,
@@ -703,6 +724,7 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 titulo_ruta,
                 acred_nombre,
                 acred_ruta,
+                firma_ruta,
             ),
         )
 
@@ -911,7 +933,8 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
                 p.inscrito_censo_2015::text,
                 COALESCE(d.dni_ruta_archivo, ''),
                 COALESCE(d.titulo_ruta_archivo, ''),
-                COALESCE(d.acreditacion_ruta_archivo, '')
+                COALESCE(d.acreditacion_ruta_archivo, ''),
+                COALESCE(d.firma_ruta_archivo, '')
             FROM profesional p
             JOIN isla ir ON ir.id_isla = p.id_isla_residencia
             LEFT JOIN documentacion_adjunta d ON d.id_profesional = p.id_profesional
@@ -948,6 +971,7 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
         "PDF DNI (Drive)",
         "PDF Título (Drive)",
         "PDF Acreditación (Drive)",
+        "Firma dibujada (Drive)",
     ]
     valores = [cabecera] + [[str(c) if c is not None else "" for c in fila] for fila in filas_bd]
 

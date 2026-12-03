@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS documentacion_adjunta (
     titulo_ruta_archivo TEXT,
     acreditacion_nombre_archivo VARCHAR(255),
     acreditacion_ruta_archivo TEXT,
+    firma_ruta_archivo TEXT,
     fecha_subida TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_titulo_o_acreditacion CHECK (
         titulo_ruta_archivo IS NOT NULL OR acreditacion_ruta_archivo IS NOT NULL
