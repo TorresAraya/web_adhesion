@@ -823,9 +823,9 @@ def enviar_correo_pdf_solicitante(
     cuerpo_html = (
         "<div style='font-family:Arial,sans-serif;color:#1d2939;max-width:680px;line-height:1.5;'>"
         "<div style='background:#1B365D;color:#ffffff;padding:16px 20px;border-radius:6px 6px 0 0;'>"
-        "<h2 style='margin:0;font-size:18px;'>Asociación de Higienistas Dentales de Canarias</h2>"
+        "<h2 style='margin:0;font-size:18px;'>Comisión Gestora / Promotora — CHBC</h2>"
         "<p style='margin:4px 0 0;font-size:12px;opacity:0.9;'>"
-        "Comisión Gestora / Promotora · Expediente Ref.: 04/2/AGR</p></div>"
+        "Colegio Profesional de Higienistas Bucodentales de Canarias · Expediente Ref.: 04/2/AGR</p></div>"
         "<div style='border:1px solid #cbd5e1;border-top:none;padding:20px;border-radius:0 0 6px 6px;'>"
         f"<p>Hola <b>{html.escape(nombre_apellidos)}</b>,</p>"
         "<p>Hemos recibido correctamente tus datos y la documentación adjunta para la iniciativa de creación del "
@@ -842,7 +842,7 @@ def enviar_correo_pdf_solicitante(
         f"{html.escape(dni_nie)}</i>).</li>"
         "</ol>"
         "<p style='font-size:13px;color:#475569;margin-top:18px;'>"
-        "Muchas gracias por tu apoyo.<br>Comisión Gestora — Asociación de Higienistas Dentales de Canarias</p>"
+        "Muchas gracias por tu apoyo.<br>Comisión Gestora / Promotora — Colegio Profesional de Higienistas Bucodentales de Canarias</p>"
         "</div></div>"
     )
 
@@ -856,7 +856,7 @@ def enviar_correo_pdf_solicitante(
         "Adjuntamos tu Documento de Adhesión Individualizada ya rellenado (Ref. Exp.: 04/2/AGR).\n"
         "Por favor, fírmalo con Certificado Digital / AutoFirma (o imprímelo, fírmalo a mano y escanéalo) "
         "y envíalo a higienistascanarias@gmail.com.\n\n"
-        "Gracias por tu apoyo.\nComisión Gestora - Asociación de Higienistas Dentales de Canarias"
+        "Gracias por tu apoyo.\nComisión Gestora / Promotora - Colegio Profesional de Higienistas Bucodentales de Canarias"
     )
     msg.add_alternative(cuerpo_html, subtype="html")
     msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename=nombre_archivo)

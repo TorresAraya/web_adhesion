@@ -47,13 +47,13 @@ def _dibujar_cabecera(c: canvas.Canvas, pagina: int) -> None:
 
     c.setFillColor(colors.white)
     c.setFont("Helvetica-Bold", 11.5)
-    c.drawString(16 * mm, h - 9.5 * mm, "ASOCIACIÓN DE HIGIENISTAS DENTALES DE CANARIAS")
+    c.drawString(16 * mm, h - 9.5 * mm, "COMISIÓN GESTORA / PROMOTORA — CHBC")
 
     c.setFont("Helvetica", 8)
     c.drawString(
         16 * mm,
         h - 15.5 * mm,
-        "Comisión Gestora / Promotora  |  C/ Fayna, n.º 35 – 35018 Las Palmas de Gran Canaria",
+        "Colegio Profesional de Higienistas Bucodentales de Canarias  |  C/ Fayna, n.º 35 – 35018 Las Palmas de Gran Canaria",
     )
 
     c.setFont("Helvetica", 8.5)
@@ -306,8 +306,8 @@ def generar_pdf_adhesion(datos: dict[str, Any]) -> bytes:
         "<b>El/La abajo firmante DECLARA BAJO SU RESPONSABILIDAD:</b><br/><br/>"
         "<b>PRIMERO.</b> Que reúne los requisitos legales y de titulación exigidos para el ejercicio de la profesión de "
         "Higienista Bucodental en el ámbito territorial de la Comunidad Autónoma de Canarias.<br/><br/>"
-        "<b>SEGUNDO.</b> Que conoce la iniciativa impulsada por la Asociación de Higienistas Dentales de Canarias "
-        "(como comisión gestora/promotora) para la creación del Colegio Profesional de Higienistas Bucodentales de Canarias, "
+        "<b>SEGUNDO.</b> Que conoce la iniciativa impulsada por la Comisión Gestora / Promotora "
+        "para la creación del Colegio Profesional de Higienistas Bucodentales de Canarias, "
         "tramitada ante la Consejería de Presidencia, Administraciones Públicas, Justicia y Seguridad del Gobierno de Canarias "
         "(Ref.: 04/2/AGR).<br/><br/>"
         "<b>TERCERO.</b> Que, a los efectos previstos en el artículo 6.2 de la Ley 10/1990, de 23 de mayo, de Colegios "
@@ -357,7 +357,7 @@ def generar_pdf_adhesion(datos: dict[str, Any]) -> bytes:
     y = _dibujar_barra_seccion(c, y, "5. CLÁUSULA INFORMATIVA SOBRE PROTECCIÓN DE DATOS (RGPD / LOPDGDD)")
 
     texto_rgpd = (
-        "• <b>Responsable del tratamiento:</b> Asociación de Higienistas Dentales de Canarias "
+        "• <b>Responsable del tratamiento:</b> Comisión Gestora / Promotora del Colegio Profesional de Higienistas Bucodentales de Canarias "
         "(C/ Fayna, n.º 35, 35018 Las Palmas de Gran Canaria).<br/><br/>"
         "• <b>Finalidad:</b> Gestionar el censo y la relación actualizada de adhesiones expresas para acreditar el respaldo "
         "mayoritario exigido legalmente en el expediente de creación del Colegio Profesional de Higienistas Bucodentales de Canarias.<br/><br/>"
@@ -367,7 +367,7 @@ def generar_pdf_adhesion(datos: dict[str, Any]) -> bytes:
         "Canarias (Dirección General de Transparencia y Participación Ciudadana) a los exclusivos efectos de comprobación "
         "censal y tramitación del Anteproyecto de Ley.<br/><br/>"
         "• <b>Derechos:</b> Puede ejercer sus derechos de acceso, rectificación, supresión, oposición, limitación y "
-        "portabilidad dirigiendo escrito a la Asociación de Higienistas Dentales de Canarias en la dirección postal indicada."
+        "portabilidad dirigiendo escrito a la Comisión Gestora / Promotora en la dirección postal indicada."
     )
     y = _dibujar_parrafo(c, margen, y, ancho_util, texto_rgpd, size=8.1, leading=11.0)
     y -= 5 * mm
@@ -442,7 +442,7 @@ def generar_pdf_adhesion(datos: dict[str, Any]) -> bytes:
     c.drawString(
         margen + 4 * mm,
         y - 21.5 * mm,
-        "3. Envíelo firmado a la Comisión Gestora de la Asociación de Higienistas Dentales de Canarias: higienistascanarias@gmail.com",
+        "3. Envíelo firmado a la Comisión Gestora / Promotora: higienistascanarias@gmail.com",
     )
 
     c.save()
