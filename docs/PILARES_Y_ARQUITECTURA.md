@@ -35,7 +35,7 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - **Lectura sencilla, reportes y firma electrónica (AutoFirma):**
      - **Google Sheets** (`GOOGLE_SHEET_ID`, creado por la app bajo el mismo scope `drive.file`): se sincroniza automáticamente con Neon tras cada adhesión y en el resumen diario (compartible en modo *Lector*).
      - **Resumen diario por correo** (`POST /enviar-resumen-diario`, protegido con `X-Cron-Secret`): disparado por **Google Cloud Scheduler** y enviado vía Gmail SMTP SSL (`SMTP_USER`, `SMTP_APP_PASSWORD`, `RESUMEN_EMAILS`).
-     - **Generación de PDF oficial para AutoFirma (`pdf_adhesion.py`, `reportlab`):** al recibir un envío en `POST /webhook-tally`, el backend genera el PDF oficial de 2 páginas rellenado con los datos del solicitante, guarda `ADHESION_PENDIENTE_FIRMA_{dni}.pdf` en su carpeta de Drive y se lo envía automáticamente por correo con instrucciones para firmarlo con Certificado Digital / AutoFirma.
+     - **Generación de PDF oficial para AutoFirma (`pdf_adhesion.py`, `reportlab`) y subida automática (`/subir-firma/{token}`):** al recibir un envío en `POST /webhook-tally`, el backend genera el PDF oficial de 2 páginas rellenado, guarda `ADHESION_PENDIENTE_FIRMA_{dni}.pdf` en Drive y envía un correo desde `higienistascanarias@gmail.com` con el PDF adjunto y un botón personal `https://adhesion-chbc-...run.app/subir-firma/{token}`. Al subir el PDF firmado, el backend guarda `ADHESION_FIRMADA_{dni}.pdf`, borra el borrador pendiente de Drive, cambia `estado_firma` a `FIRMADO` en Neon y actualiza Google Sheets al instante.
 
 5. **Herramientas de Desarrollo (MCP):**
    - Configurados en `C:\Users\Charlie\.gemini\config\mcp_config.json`:
@@ -67,6 +67,7 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - `titulo_nombre_archivo`, `titulo_ruta_archivo` (nullable).
    - `acreditacion_nombre_archivo`, `acreditacion_ruta_archivo` (nullable).
    - `firma_ruta_archivo` (nullable, enlace de Google Drive a `FIRMA_{dni}.png` dibujada en Tally).
+   - `carpeta_drive_id`, `adhesion_pendiente_drive_id`, `adhesion_firmada_ruta_archivo`, `estado_firma` (`PENDIENTE` / `FIRMADO`), `token_firma` (`UNIQUE`), `fecha_firma_recibida`.
    - Restricciones `CHECK`:
      - `chk_titulo_o_acreditacion`: al menos `titulo_ruta_archivo` o `acreditacion_ruta_archivo` debe ser no nulo.
      - `chk_titulo_completo` y `chk_acreditacion_completa`: evitan guardar nombre sin ruta o viceversa.

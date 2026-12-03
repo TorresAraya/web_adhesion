@@ -9,13 +9,14 @@ import json
 import logging
 import os
 import re
+import secrets
 import smtplib
 from typing import Annotated, Any, List
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 import psycopg2
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
@@ -68,6 +69,9 @@ CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
 SMTP_USER = os.getenv("SMTP_USER", "").strip()
 SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").strip()
 RESUMEN_EMAILS = os.getenv("RESUMEN_EMAILS", "").strip()
+PUBLIC_BASE_URL = os.getenv(
+    "PUBLIC_BASE_URL", "https://adhesion-chbc-461941631795.europe-west1.run.app"
+).strip().rstrip("/")
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
@@ -150,9 +154,9 @@ def crear_carpeta_persona(servicio, nombre_apellidos: str, dni_nie: str) -> str:
     return carpeta.get("id")
 
 
-def subir_a_drive(
+def subir_a_drive_con_id(
     servicio, contenido: bytes, nombre_archivo: str, mime_type: str, carpeta_destino_id: str
-) -> str:
+) -> tuple[str, str]:
     metadata = {
         "name": nombre_archivo,
         "parents": [carpeta_destino_id],
@@ -163,7 +167,26 @@ def subir_a_drive(
         .create(body=metadata, media_body=media, fields="id, webViewLink")
         .execute()
     )
-    return archivo_subido.get("webViewLink")
+    return archivo_subido.get("id"), archivo_subido.get("webViewLink")
+
+
+def subir_a_drive(
+    servicio, contenido: bytes, nombre_archivo: str, mime_type: str, carpeta_destino_id: str
+) -> str:
+    _, enlace = subir_a_drive_con_id(
+        servicio, contenido, nombre_archivo, mime_type, carpeta_destino_id
+    )
+    return enlace
+
+
+def eliminar_archivo_drive(servicio, file_id: str) -> None:
+    if not file_id:
+        return
+    try:
+        servicio.files().delete(fileId=file_id).execute()
+        logger.info("Archivo borrador %s eliminado de Google Drive.", file_id)
+    except Exception:
+        logger.warning("No se pudo eliminar el archivo %s de Google Drive.", file_id, exc_info=True)
 
 
 # ============================================================================
@@ -708,14 +731,16 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 (id_prof, id_isla),
             )
 
+        token_firma = secrets.token_urlsafe(32)
+
         cur.execute(
             """
             INSERT INTO documentacion_adjunta (
                 id_profesional, dni_nombre_archivo, dni_ruta_archivo,
                 titulo_nombre_archivo, titulo_ruta_archivo,
                 acreditacion_nombre_archivo, acreditacion_ruta_archivo,
-                firma_ruta_archivo
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                firma_ruta_archivo, carpeta_drive_id, estado_firma, token_firma
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDIENTE', %s);
             """,
             (
                 id_prof,
@@ -726,6 +751,8 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 acred_nombre,
                 acred_ruta,
                 firma_ruta,
+                subcarpeta_id,
+                token_firma,
             ),
         )
 
@@ -768,18 +795,25 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 "fecha_firma": str(fecha_firma_raw).strip() if fecha_firma_raw else None,
             }
             pdf_adhesion_bytes = generar_pdf_adhesion(datos_pdf)
-            subir_a_drive(
+            pendiente_file_id, _ = subir_a_drive_con_id(
                 servicio_drive,
                 pdf_adhesion_bytes,
                 f"ADHESION_PENDIENTE_FIRMA_{dni_limpio}.pdf",
                 "application/pdf",
                 subcarpeta_id,
             )
+            cur.execute(
+                "UPDATE documentacion_adjunta SET adhesion_pendiente_drive_id = %s WHERE id_profesional = %s;",
+                (pendiente_file_id, id_prof),
+            )
+            conn.commit()
+            url_subida_firma = f"{PUBLIC_BASE_URL}/subir-firma/{token_firma}"
             enviar_correo_pdf_solicitante(
                 email_destino=email_limpio,
                 nombre_apellidos=nombre_limpio,
                 dni_nie=dni_limpio,
                 pdf_bytes=pdf_adhesion_bytes,
+                url_subida=url_subida_firma,
             )
         except Exception:
             logger.exception(
@@ -810,7 +844,11 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
 
 
 def enviar_correo_pdf_solicitante(
-    email_destino: str, nombre_apellidos: str, dni_nie: str, pdf_bytes: bytes
+    email_destino: str,
+    nombre_apellidos: str,
+    dni_nie: str,
+    pdf_bytes: bytes,
+    url_subida: str = "",
 ) -> None:
     """Envía al solicitante su Documento de Adhesión ya relleno en PDF para firmar con AutoFirma."""
     if not (SMTP_USER and SMTP_APP_PASSWORD):
@@ -821,6 +859,28 @@ def enviar_correo_pdf_solicitante(
         return
 
     nombre_archivo = f"Documento_Adhesion_{dni_nie}.pdf"
+    bloque_boton = ""
+    texto_paso3 = (
+        "Envía el PDF ya firmado a <b>higienistascanarias@gmail.com</b> "
+        f"(indicando en el asunto <i>Adhesión firmada - {html.escape(dni_nie)}</i>)."
+    )
+    texto_plano_paso3 = "y envíalo a higienistascanarias@gmail.com."
+    if url_subida:
+        bloque_boton = (
+            "<p style='margin:20px 0;text-align:center;'>"
+            f"<a href='{html.escape(url_subida)}' "
+            "style='display:inline-block;background:#1B365D;color:#ffffff;padding:12px 22px;"
+            "text-decoration:none;border-radius:6px;font-weight:bold;font-size:15px;'>"
+            "Subir mi documento ya firmado (.pdf)</a></p>"
+            "<p style='font-size:12px;color:#64748b;text-align:center;'>"
+            f"Enlace directo personal: <a href='{html.escape(url_subida)}'>{html.escape(url_subida)}</a></p>"
+        )
+        texto_paso3 = (
+            "Pulsa el botón azul de abajo para <b>subir directamente tu PDF ya firmado</b> "
+            "(quedará archivado automáticamente en tu expediente, sin necesidad de enviar correos)."
+        )
+        texto_plano_paso3 = f"y súbelo directamente en tu enlace personal: {url_subida}"
+
     cuerpo_html = (
         "<div style='font-family:Arial,sans-serif;color:#1d2939;max-width:680px;line-height:1.5;'>"
         "<div style='background:#1B365D;color:#ffffff;padding:16px 20px;border-radius:6px 6px 0 0;'>"
@@ -838,10 +898,9 @@ def enviar_correo_pdf_solicitante(
         "<li>Fírmalo con tu <b>Certificado Digital (FNMT / DNIe) mediante AutoFirma</b> "
         "(<a href='https://firmaelectronica.gob.es/Home/Descargas.html'>descargar AutoFirma oficial</a>) "
         "o, si no dispones de certificado digital, imprímelo, fírmalo a mano y escanéalo en PDF.</li>"
-        "<li>Envía el PDF ya firmado a <b>higienistascanarias@gmail.com</b> "
-        "(indicando en el asunto <i>Adhesión firmada - "
-        f"{html.escape(dni_nie)}</i>).</li>"
+        f"<li>{texto_paso3}</li>"
         "</ol>"
+        f"{bloque_boton}"
         "<p style='font-size:13px;color:#475569;margin-top:18px;'>"
         "Muchas gracias por tu apoyo.<br>Comisión Gestora / Promotora — Colegio Profesional de Higienistas Bucodentales de Canarias</p>"
         "</div></div>"
@@ -856,7 +915,7 @@ def enviar_correo_pdf_solicitante(
         f"Hola {nombre_apellidos},\n\n"
         "Adjuntamos tu Documento de Adhesión Individualizada ya rellenado (Ref. Exp.: 04/2/AGR).\n"
         "Por favor, fírmalo con Certificado Digital / AutoFirma (o imprímelo, fírmalo a mano y escanéalo) "
-        "y envíalo a higienistascanarias@gmail.com.\n\n"
+        f"{texto_plano_paso3}\n\n"
         "Gracias por tu apoyo.\nComisión Gestora / Promotora - Colegio Profesional de Higienistas Bucodentales de Canarias"
     )
     msg.add_alternative(cuerpo_html, subtype="html")
@@ -935,7 +994,9 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
                 COALESCE(d.dni_ruta_archivo, ''),
                 COALESCE(d.titulo_ruta_archivo, ''),
                 COALESCE(d.acreditacion_ruta_archivo, ''),
-                COALESCE(d.firma_ruta_archivo, '')
+                COALESCE(d.firma_ruta_archivo, ''),
+                COALESCE(d.estado_firma, 'PENDIENTE'),
+                COALESCE(d.adhesion_firmada_ruta_archivo, '')
             FROM profesional p
             JOIN isla ir ON ir.id_isla = p.id_isla_residencia
             LEFT JOIN documentacion_adjunta d ON d.id_profesional = p.id_profesional
@@ -973,6 +1034,8 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
         "PDF Título (Drive)",
         "PDF Acreditación (Drive)",
         "Firma dibujada (Drive)",
+        "Estado firma",
+        "PDF Adhesión Firmada (Drive)",
     ]
     valores = [cabecera] + [[str(c) if c is not None else "" for c in fila] for fila in filas_bd]
 
@@ -1000,6 +1063,16 @@ def obtener_datos_resumen() -> dict[str, Any]:
         cur = conn.cursor()
         cur.execute("SELECT COUNT(*) FROM profesional;")
         total_prof = cur.fetchone()[0]
+
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE estado_firma = 'FIRMADO') AS firmados,
+                COUNT(*) FILTER (WHERE COALESCE(estado_firma, 'PENDIENTE') <> 'FIRMADO') AS pendientes
+            FROM documentacion_adjunta;
+            """
+        )
+        total_firmados, total_pendientes = cur.fetchone()
 
         cur.execute(
             """
@@ -1048,6 +1121,8 @@ def obtener_datos_resumen() -> dict[str, Any]:
 
         return {
             "total_prof": total_prof,
+            "total_firmados": total_firmados,
+            "total_pendientes": total_pendientes,
             "nuevos_24h": nuevos_24h,
             "por_isla": por_isla,
             "total_errores": total_errores,
@@ -1121,7 +1196,9 @@ def construir_resumen_html(datos: dict[str, Any]) -> str:
         "<div style='font-family:Arial,sans-serif;color:#1d2939;max-width:720px;'>"
         "<h2>Resumen Diario — Adhesiones CHBC</h2>"
         f"<p><b>Total acumulado:</b> {datos['total_prof']} profesional(es) &nbsp;|&nbsp; "
-        f"<b>Nuevas (últimas 24 h):</b> {len(nuevos)}</p>"
+        f"<b>Nuevas (últimas 24 h):</b> {len(nuevos)}<br>"
+        f"<b>Firmados (AutoFirma):</b> <span style='color:#067647;'>{datos.get('total_firmados', 0)}</span> &nbsp;|&nbsp; "
+        f"<b>Pendientes de firma:</b> <span style='color:#b54708;'>{datos.get('total_pendientes', 0)}</span></p>"
         f"{enlace_sheet}"
         "<h3>Nuevas adhesiones (últimas 24 h)</h3>"
         f"{bloque_nuevos}"
@@ -1190,3 +1267,246 @@ async def enviar_resumen_diario(request: Request):
     except Exception as e:
         logger.exception("Error ejecutando /enviar-resumen-diario")
         raise HTTPException(status_code=500, detail=f"Error enviando resumen diario: {e}")
+
+
+# ============================================================================
+# SUBIDA AUTOMÁTICA DEL DOCUMENTO FIRMADO (GET / POST /subir-firma/{token})
+# ============================================================================
+def _render_pagina_subida_firma(titulo: str, cuerpo_html: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{html.escape(titulo)} — CHBC</title>
+  <style>
+    body {{ font-family: 'Segoe UI', Arial, sans-serif; background: #f1f5f9; color: #1d2939; margin: 0; padding: 24px 16px; }}
+    .card {{ max-width: 580px; margin: 24px auto; background: #ffffff; border-radius: 10px; box-shadow: 0 4px 20px rgba(15,23,42,.08); overflow: hidden; }}
+    .header {{ background: #1B365D; color: #ffffff; padding: 20px 24px; }}
+    .header h1 {{ margin: 0; font-size: 18px; }}
+    .header p {{ margin: 6px 0 0; font-size: 12px; opacity: 0.9; }}
+    .content {{ padding: 24px; line-height: 1.55; }}
+    .btn {{ display: inline-block; width: 100%; background: #1B365D; color: #ffffff; border: none; padding: 13px 18px; border-radius: 6px; font-size: 15px; font-weight: 600; cursor: pointer; margin-top: 14px; }}
+    .btn:hover {{ background: #142847; }}
+    .file-box {{ border: 2px dashed #cbd5e1; border-radius: 8px; padding: 18px; background: #f8fafc; text-align: center; margin: 14px 0; }}
+    .ok {{ background: #ecfdf3; border: 1px solid #abefc6; color: #067647; padding: 14px 16px; border-radius: 8px; }}
+    .err {{ background: #fef3f2; border: 1px solid #fecdca; color: #b42318; padding: 14px 16px; border-radius: 8px; }}
+    .muted {{ font-size: 13px; color: #64748b; margin-top: 16px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <h1>Comisión Gestora / Promotora — CHBC</h1>
+      <p>Colegio Profesional de Higienistas Bucodentales de Canarias · Ref. Exp.: 04/2/AGR</p>
+    </div>
+    <div class="content">
+      {cuerpo_html}
+      <p class="muted">¿Necesitas ayuda? Escríbenos a <b>higienistascanarias@gmail.com</b>.</p>
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+def _buscar_por_token_firma(token: str) -> dict[str, Any] | None:
+    conn = None
+    cur = None
+    try:
+        conn = conectar_bd()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT p.id_profesional, p.dni_nie, p.nombre_apellidos,
+                   d.carpeta_drive_id, d.adhesion_pendiente_drive_id,
+                   d.estado_firma, d.adhesion_firmada_ruta_archivo
+            FROM documentacion_adjunta d
+            JOIN profesional p ON p.id_profesional = d.id_profesional
+            WHERE d.token_firma = %s;
+            """,
+            (token,),
+        )
+        fila = cur.fetchone()
+        if not fila:
+            return None
+        return {
+            "id_profesional": fila[0],
+            "dni_nie": fila[1],
+            "nombre_apellidos": fila[2],
+            "carpeta_drive_id": fila[3],
+            "adhesion_pendiente_drive_id": fila[4],
+            "estado_firma": fila[5],
+            "adhesion_firmada_ruta_archivo": fila[6],
+        }
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+@app.get("/subir-firma/{token}", response_class=HTMLResponse)
+async def pagina_subir_firma(token: str):
+    reg = await run_in_threadpool(_buscar_por_token_firma, token.strip())
+    if not reg:
+        return HTMLResponse(
+            _render_pagina_subida_firma(
+                "Enlace no válido",
+                "<div class='err'><b>Enlace no válido o expirado.</b><br>"
+                "Comprueba que has copiado el enlace completo del correo recibido.</div>",
+            ),
+            status_code=404,
+        )
+
+    if reg["estado_firma"] == "FIRMADO":
+        return HTMLResponse(
+            _render_pagina_subida_firma(
+                "Documento ya recibido",
+                f"<div class='ok'><b>¡Tu documento firmado ya consta registrado!</b><br><br>"
+                f"Hola <b>{html.escape(reg['nombre_apellidos'])}</b> ({html.escape(reg['dni_nie'])}), "
+                "ya hemos archivado tu Documento de Adhesión firmado en tu expediente. "
+                "No necesitas realizar ninguna acción adicional.</div>",
+            )
+        )
+
+    cuerpo = (
+        f"<p>Hola <b>{html.escape(reg['nombre_apellidos'])}</b> "
+        f"(DNI/NIE: <code>{html.escape(reg['dni_nie'])}</code>),</p>"
+        "<p>Selecciona tu <b>Documento de Adhesión ya firmado en formato PDF</b> "
+        "(con AutoFirma / Certificado Digital o escaneado firmado a mano) para archivarlo "
+        "automáticamente en tu expediente:</p>"
+        f"<form action='/subir-firma/{html.escape(token)}' method='post' enctype='multipart/form-data'>"
+        "<div class='file-box'>"
+        "<input type='file' name='archivo_firmado' accept='.pdf,application/pdf' required>"
+        "<p class='muted' style='margin:8px 0 0;'>Formato admitido: solo PDF (máximo 15 MB)</p>"
+        "</div>"
+        "<button type='submit' class='btn'>Enviar Documento Firmado</button>"
+        "</form>"
+    )
+    return HTMLResponse(_render_pagina_subida_firma("Subir Documento Firmado", cuerpo))
+
+
+def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> str:
+    servicio_drive = obtener_servicio_drive()
+    carpeta_id = reg["carpeta_drive_id"]
+    if not carpeta_id:
+        carpeta_id = crear_carpeta_persona(
+            servicio_drive, reg["nombre_apellidos"], reg["dni_nie"]
+        )
+
+    _, enlace_firmado = subir_a_drive_con_id(
+        servicio_drive,
+        contenido_pdf,
+        f"ADHESION_FIRMADA_{reg['dni_nie']}.pdf",
+        "application/pdf",
+        carpeta_id,
+    )
+
+    if reg["adhesion_pendiente_drive_id"]:
+        eliminar_archivo_drive(servicio_drive, reg["adhesion_pendiente_drive_id"])
+
+    conn = None
+    cur = None
+    try:
+        conn = conectar_bd()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE documentacion_adjunta
+            SET estado_firma = 'FIRMADO',
+                adhesion_firmada_ruta_archivo = %s,
+                adhesion_pendiente_drive_id = NULL,
+                fecha_firma_recibida = NOW()
+            WHERE id_profesional = %s;
+            """,
+            (enlace_firmado, reg["id_profesional"]),
+        )
+        conn.commit()
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+    if GOOGLE_SHEET_ID:
+        try:
+            sincronizar_google_sheets()
+        except Exception:
+            logger.exception("Error re-sincronizando Google Sheets tras subir documento firmado.")
+
+    logger.info(
+        "Documento firmado recibido OK -> id_profesional=%s, dni=%s",
+        reg["id_profesional"],
+        reg["dni_nie"],
+    )
+    return enlace_firmado
+
+
+@app.post("/subir-firma/{token}", response_class=HTMLResponse)
+async def recibir_documento_firmado(
+    token: str,
+    archivo_firmado: Annotated[UploadFile, File()],
+):
+    reg = await run_in_threadpool(_buscar_por_token_firma, token.strip())
+    if not reg:
+        return HTMLResponse(
+            _render_pagina_subida_firma(
+                "Enlace no válido",
+                "<div class='err'><b>Enlace no válido o expirado.</b></div>",
+            ),
+            status_code=404,
+        )
+
+    if reg["estado_firma"] == "FIRMADO":
+        return HTMLResponse(
+            _render_pagina_subida_firma(
+                "Documento ya recibido",
+                "<div class='ok'><b>Tu documento firmado ya había sido registrado anteriormente.</b></div>",
+            )
+        )
+
+    nombre = (archivo_firmado.filename or "").lower()
+    contenido = await archivo_firmado.read()
+
+    if not nombre.endswith(".pdf") or not contenido.startswith(b"%PDF-"):
+        return HTMLResponse(
+            _render_pagina_subida_firma(
+                "Archivo no válido",
+                "<div class='err'><b>El archivo seleccionado no es un PDF válido.</b><br>"
+                f"Por favor, <a href='/subir-firma/{html.escape(token)}'>vuelve atrás</a> y sube el PDF firmado.</div>",
+            ),
+            status_code=400,
+        )
+
+    if len(contenido) > 15 * 1024 * 1024:
+        return HTMLResponse(
+            _render_pagina_subida_firma(
+                "Archivo demasiado grande",
+                "<div class='err'><b>El archivo supera el límite de 15 MB.</b><br>"
+                f"<a href='/subir-firma/{html.escape(token)}'>Volver a intentarlo</a>.</div>",
+            ),
+            status_code=400,
+        )
+
+    try:
+        await run_in_threadpool(_procesar_subida_firma, reg, contenido)
+    except Exception:
+        logger.exception("Error procesando subida de documento firmado para token %s", token[:8])
+        return HTMLResponse(
+            _render_pagina_subida_firma(
+                "Error temporal",
+                "<div class='err'><b>Hubo un error temporal guardando tu documento.</b><br>"
+                f"Por favor, <a href='/subir-firma/{html.escape(token)}'>inténtalo de nuevo</a> en unos segundos.</div>",
+            ),
+            status_code=500,
+        )
+
+    return HTMLResponse(
+        _render_pagina_subida_firma(
+            "¡Documento firmado recibido!",
+            f"<div class='ok'><b>¡Documento de Adhesión firmado recibido correctamente!</b><br><br>"
+            f"Muchas gracias, <b>{html.escape(reg['nombre_apellidos'])}</b>. "
+            "Tu documento ya está archivado en tu expediente de adhesión al Colegio Profesional de "
+            "Higienistas Bucodentales de Canarias (Ref. Exp.: 04/2/AGR). Ya puedes cerrar esta ventana.</div>",
+        )
+    )

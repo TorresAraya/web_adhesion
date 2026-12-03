@@ -79,6 +79,12 @@ CREATE TABLE IF NOT EXISTS documentacion_adjunta (
     acreditacion_nombre_archivo VARCHAR(255),
     acreditacion_ruta_archivo TEXT,
     firma_ruta_archivo TEXT,
+    carpeta_drive_id VARCHAR(120),
+    adhesion_pendiente_drive_id VARCHAR(120),
+    adhesion_firmada_ruta_archivo TEXT,
+    estado_firma VARCHAR(20) NOT NULL DEFAULT 'PENDIENTE',
+    token_firma VARCHAR(100) UNIQUE,
+    fecha_firma_recibida TIMESTAMPTZ,
     fecha_subida TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_titulo_o_acreditacion CHECK (
         titulo_ruta_archivo IS NOT NULL OR acreditacion_ruta_archivo IS NOT NULL
