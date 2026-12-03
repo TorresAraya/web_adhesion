@@ -1,5 +1,6 @@
 import base64
 from email.message import EmailMessage
+from email.utils import formataddr
 import hashlib
 import hmac
 import html
@@ -848,7 +849,7 @@ def enviar_correo_pdf_solicitante(
 
     msg = EmailMessage()
     msg["Subject"] = f"[CHBC] Tu Documento de Adhesión listo para firmar ({dni_nie})"
-    msg["From"] = SMTP_USER
+    msg["From"] = formataddr(("Comisión Gestora / Promotora CHBC", SMTP_USER))
     msg["To"] = email_destino
     msg["Reply-To"] = "higienistascanarias@gmail.com"
     msg.set_content(
@@ -1154,7 +1155,7 @@ def ejecutar_resumen_y_correo() -> dict[str, Any]:
         f"[CHBC] Resumen diario adhesiones: {datos['total_prof']} total "
         f"(+{len(datos['nuevos_24h'])} en 24h)"
     )
-    msg["From"] = SMTP_USER
+    msg["From"] = formataddr(("Comisión Gestora / Promotora CHBC", SMTP_USER))
     msg["To"] = ", ".join(destinatarios)
     msg.set_content(
         f"Resumen diario CHBC: {datos['total_prof']} adhesiones totales "
