@@ -584,6 +584,12 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
         detalle_situacion = (
             str(det_sit_raw).strip() if det_sit_raw and str(det_sit_raw).strip() else None
         )
+        if situacion_profesional == "OTRA" and "Especifica la otra situación profesional" in por_etiqueta:
+            otra_sit_opts = resolver_opciones_tally(
+                por_etiqueta["Especifica la otra situación profesional"]
+            )
+            if otra_sit_opts:
+                detalle_situacion = otra_sit_opts[0].strip()
 
         censo_txt = resolver_opciones_tally(
             por_etiqueta["¿Constaba inscrito/a en el Censo Definitivo de 2015?"]
