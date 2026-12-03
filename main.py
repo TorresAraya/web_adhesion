@@ -22,6 +22,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 
+from pdf_adhesion import generar_pdf_adhesion
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("adhesion")
 
@@ -77,6 +79,17 @@ ISLAS_MAP = {
     "la gomera": 6,
     "el hierro": 7,
     "la graciosa": 8,
+}
+
+ISLAS_NOMBRES = {
+    1: "Gran Canaria",
+    2: "Tenerife",
+    3: "Lanzarote",
+    4: "Fuerteventura",
+    5: "La Palma",
+    6: "La Gomera",
+    7: "El Hierro",
+    8: "La Graciosa",
 }
 
 
@@ -701,6 +714,55 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
             nombre_limpio,
             dni_limpio,
         )
+
+        # 6. Generar PDF oficial de 2 páginas relleno, guardarlo en Drive y enviarlo al solicitante para firma con AutoFirma
+        try:
+            lugar_firma_raw = por_etiqueta.get("Lugar de firma (municipio / localidad)", {}).get("value")
+            fecha_firma_raw = por_etiqueta.get("Fecha de firma", {}).get("value")
+            datos_pdf = {
+                "nombre_apellidos": nombre_limpio,
+                "dni_nie": dni_limpio,
+                "fecha_nacimiento": fecha_nacimiento,
+                "domicilio_notificaciones": domicilio,
+                "codigo_postal": codigo_postal,
+                "localidad": localidad,
+                "isla_residencia": ISLAS_NOMBRES.get(id_isla_residencia, isla_res_txt),
+                "telefono": telefono,
+                "email": email_limpio,
+                "tipo_titulacion": tipo_titulacion,
+                "otra_titulacion_detalle": otra_titulacion_detalle,
+                "centro_expedicion": centro_expedicion,
+                "anio_titulo": anio_titulo,
+                "situacion_profesional": situacion_profesional,
+                "detalle_situacion": detalle_situacion,
+                "islas_ejercicio": ", ".join(
+                    ISLAS_NOMBRES[i] for i in sorted(islas_ejercicio_ids) if i in ISLAS_NOMBRES
+                ),
+                "inscrito_censo_2015": inscrito_censo_2015,
+                "tiene_titulo": bool(archivo_titulo),
+                "tiene_acreditacion": bool(archivo_acreditacion),
+                "lugar_firma": str(lugar_firma_raw).strip() if lugar_firma_raw else localidad,
+                "fecha_firma": str(fecha_firma_raw).strip() if fecha_firma_raw else None,
+            }
+            pdf_adhesion_bytes = generar_pdf_adhesion(datos_pdf)
+            subir_a_drive(
+                servicio_drive,
+                pdf_adhesion_bytes,
+                f"ADHESION_PENDIENTE_FIRMA_{dni_limpio}.pdf",
+                "application/pdf",
+                subcarpeta_id,
+            )
+            enviar_correo_pdf_solicitante(
+                email_destino=email_limpio,
+                nombre_apellidos=nombre_limpio,
+                dni_nie=dni_limpio,
+                pdf_bytes=pdf_adhesion_bytes,
+            )
+        except Exception:
+            logger.exception(
+                "Error generando/enviando el PDF de adhesión para firma del envío %s", submission_id
+            )
+
         if GOOGLE_SHEET_ID:
             try:
                 sincronizar_google_sheets()
@@ -722,6 +784,66 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
             cur.close()
         if conn:
             conn.close()
+
+
+def enviar_correo_pdf_solicitante(
+    email_destino: str, nombre_apellidos: str, dni_nie: str, pdf_bytes: bytes
+) -> None:
+    """Envía al solicitante su Documento de Adhesión ya relleno en PDF para firmar con AutoFirma."""
+    if not (SMTP_USER and SMTP_APP_PASSWORD):
+        logger.warning(
+            "SMTP_USER / SMTP_APP_PASSWORD no configurados; no se envió el PDF a %s.",
+            email_destino,
+        )
+        return
+
+    nombre_archivo = f"Documento_Adhesion_{dni_nie}.pdf"
+    cuerpo_html = (
+        "<div style='font-family:Arial,sans-serif;color:#1d2939;max-width:680px;line-height:1.5;'>"
+        "<div style='background:#1B365D;color:#ffffff;padding:16px 20px;border-radius:6px 6px 0 0;'>"
+        "<h2 style='margin:0;font-size:18px;'>Asociación de Higienistas Dentales de Canarias</h2>"
+        "<p style='margin:4px 0 0;font-size:12px;opacity:0.9;'>"
+        "Comisión Gestora / Promotora · Expediente Ref.: 04/2/AGR</p></div>"
+        "<div style='border:1px solid #cbd5e1;border-top:none;padding:20px;border-radius:0 0 6px 6px;'>"
+        f"<p>Hola <b>{html.escape(nombre_apellidos)}</b>,</p>"
+        "<p>Hemos recibido correctamente tus datos y la documentación adjunta para la iniciativa de creación del "
+        "<b>Colegio Profesional de Higienistas Bucodentales de Canarias</b>.</p>"
+        "<p>Adjunto a este correo encontrarás tu <b>Documento de Adhesión Individualizada ya rellenado</b> "
+        f"(<code>{html.escape(nombre_archivo)}</code>) para que completes el último paso de <b>firma digital</b>:</p>"
+        "<ol>"
+        "<li>Descarga el archivo PDF adjunto y comprueba que tus datos son correctos.</li>"
+        "<li>Fírmalo con tu <b>Certificado Digital (FNMT / DNIe) mediante AutoFirma</b> "
+        "(<a href='https://firmaelectronica.gob.es/Home/Descargas.html'>descargar AutoFirma oficial</a>) "
+        "o, si no dispones de certificado digital, imprímelo, fírmalo a mano y escanéalo en PDF.</li>"
+        "<li>Envía el PDF ya firmado a <b>higienistascanarias@gmail.com</b> "
+        "(indicando en el asunto <i>Adhesión firmada - "
+        f"{html.escape(dni_nie)}</i>).</li>"
+        "</ol>"
+        "<p style='font-size:13px;color:#475569;margin-top:18px;'>"
+        "Muchas gracias por tu apoyo.<br>Comisión Gestora — Asociación de Higienistas Dentales de Canarias</p>"
+        "</div></div>"
+    )
+
+    msg = EmailMessage()
+    msg["Subject"] = f"[CHBC] Tu Documento de Adhesión listo para firmar ({dni_nie})"
+    msg["From"] = SMTP_USER
+    msg["To"] = email_destino
+    msg["Reply-To"] = "higienistascanarias@gmail.com"
+    msg.set_content(
+        f"Hola {nombre_apellidos},\n\n"
+        "Adjuntamos tu Documento de Adhesión Individualizada ya rellenado (Ref. Exp.: 04/2/AGR).\n"
+        "Por favor, fírmalo con Certificado Digital / AutoFirma (o imprímelo, fírmalo a mano y escanéalo) "
+        "y envíalo a higienistascanarias@gmail.com.\n\n"
+        "Gracias por tu apoyo.\nComisión Gestora - Asociación de Higienistas Dentales de Canarias"
+    )
+    msg.add_alternative(cuerpo_html, subtype="html")
+    msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename=nombre_archivo)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+        smtp.login(SMTP_USER, SMTP_APP_PASSWORD)
+        smtp.send_message(msg)
+
+    logger.info("PDF de adhesión (%s) enviado por correo a %s", nombre_archivo, email_destino)
 
 
 @app.post("/webhook-tally")

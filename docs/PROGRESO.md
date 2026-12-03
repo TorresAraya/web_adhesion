@@ -47,10 +47,10 @@
 - [x] Actualizar el webhook de Tally (`mRLLyK`) a `https://adhesion-chbc-461941631795.europe-west1.run.app/webhook-tally` con `TALLY_SIGNING_SECRET`.
 - [x] Realizar envío final de prueba en producción (sin túnel local) y verificar en Neon + Google Drive (`J1y4jvr` -> `id_profesional = 1`, *"Yoni"*, 0 errores).
 
-### Fase 5: Reporte Diario por Correo y Google Sheets (En curso)
+### Fase 5: Reporte Diario por Correo y Google Sheets (Completada)
 - [x] Implementar sincronización automática a Google Sheets (`GOOGLE_SHEET_ID`) y endpoint protegido `POST /enviar-resumen-diario` (Gmail SMTP + `X-Cron-Secret`) en `main.py`.
-- [ ] Habilitar Google Sheets API y crear el Sheet inicial `Adhesiones CHBC (Solo Lectura)` con nuestra app (mismo scope `drive.file`).
-- [ ] Añadir las variables (`GOOGLE_SHEET_ID`, `CRON_SECRET`, `SMTP_USER`, `SMTP_APP_PASSWORD`, `RESUMEN_EMAILS`) en Cloud Run y crear el trabajo diario en Google Cloud Scheduler.
+- [x] Habilitar Google Sheets API + Cloud Scheduler API, crear el Sheet `Adhesiones CHBC (Solo Lectura)` (`1w2e3wwWMxIkrev7Tuup7lVXycyDMKfYJ_XNyuxIZNTw`), sincronizar desde Neon y actualizar `GOOGLE_SHEET_ID` + `CRON_SECRET` en Cloud Run.
+- [x] Configurar variables SMTP (`SMTP_USER`, `SMTP_APP_PASSWORD`, `RESUMEN_EMAILS`) en Cloud Run (`adhesion-chbc-00008-dx8`), crear el trabajo diario `resumen-diario-adhesiones-chbc` en Cloud Scheduler (`0 9 * * * Atlantic/Canary`) y verificar el envío real de correo (`200 OK`, 2 destinatarios, 2 filas sincronizadas).
 
 ---
 
@@ -63,3 +63,7 @@
   - Auditado y configurado el borrador `8NQxbz` en Tally vía MCP: filtro `.pdf` en los 3 `FILE_UPLOAD`, rango `1950-2026` en `Año del título`, `Clínica / Centro o detalle` opcional, idioma `es` y las 3 reglas de lógica condicional.
   - Implementado `POST /webhook-tally` en `main.py`, instalado `cloudflared`, creado el webhook `mRLLyK` en Tally y completada la prueba End-to-End real (`q5yQxW2` -> carpeta `AAAA - AAAAA547` en Drive + `id_profesional = 3` en PostgreSQL).
   - Desplegado en producción 24/7: **Neon** (`schema.sql`), **Google Cloud OAuth** en Producción (nuevo `token.json`), **Google Cloud Run** (`https://adhesion-chbc-461941631795.europe-west1.run.app`), webhook Tally actualizado con `Tally-Signature` y configurado MCP `postgres-neon` en modo solo lectura.
+  - Instalado Google Cloud CLI (`594.0.1`), autenticado sobre `adhesion-higienistas` y configurado el servidor MCP oficial `gcloud` (`@google-cloud/gcloud-mcp`).
+  - Implementada Fase 5: Google Sheets `Adhesiones CHBC (Solo Lectura)` (`1w2e3wwWMxIkrev7Tuup7lVXycyDMKfYJ_XNyuxIZNTw`) sincronizado automáticamente y correo diario 09:00 (`Atlantic/Canary`) vía Cloud Scheduler + Gmail SMTP a `torresaraya@outlook.com` y `joni.tr@gmail.com`. Limpiados todos los registros de prueba.
+  - **2026-12-03:** Actualizado y publicado el formulario Tally `8NQxbz` fiel al PDF oficial (cabecera institucional Exp. `04/2/AGR`, Apartado 3 Manifestación Expresa, Apartado 5 RGPD/LOPDGDD, Apartado 6 Lugar/Fecha/Firma `SIGNATURE`, página de confirmación y estética azul marino `#1B365D`, conservando intactos todos los títulos leídos por el webhook). Regla condicional añadida para `Clínica / Centro o detalle` (solo visible/obligatorio con opción A).
+  - **2026-12-03 (Firma Digital / AutoFirma):** Creado `pdf_adhesion.py` (`reportlab`) que genera el PDF oficial de 2 páginas relleno listo para AutoFirma/Certificado Digital, conectado en `main.py` para guardarlo en Drive (`ADHESION_PENDIENTE_FIRMA_{dni}.pdf`) y enviarlo automáticamente por correo al solicitante; desplegado a Cloud Run vía GitHub.

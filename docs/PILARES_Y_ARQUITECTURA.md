@@ -32,15 +32,17 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - Local: BD `adhesion_higienistas` en `localhost:5432` (gestionada con pgAdmin 4 y accesible para agentes vía MCP `postgres-adhesion`).
    - Producción (elegida): **Neon** (plan Free) inicializada con `schema.sql` y conectada mediante `DATABASE_URL`.
    - Hosting Backend (producción activa): **Google Cloud Run** (`https://adhesion-chbc-461941631795.europe-west1.run.app`, región `europe-west1`, conectado a GitHub `TorresAraya/web_adhesion`, empaquetado con `Dockerfile`, credenciales OAuth inyectadas vía `GOOGLE_TOKEN_JSON`, firma `Tally-Signature` activa y health check en `GET /health`).
-   - **Lectura sencilla y reportes diarios:**
+   - **Lectura sencilla, reportes y firma electrónica (AutoFirma):**
      - **Google Sheets** (`GOOGLE_SHEET_ID`, creado por la app bajo el mismo scope `drive.file`): se sincroniza automáticamente con Neon tras cada adhesión y en el resumen diario (compartible en modo *Lector*).
      - **Resumen diario por correo** (`POST /enviar-resumen-diario`, protegido con `X-Cron-Secret`): disparado por **Google Cloud Scheduler** y enviado vía Gmail SMTP SSL (`SMTP_USER`, `SMTP_APP_PASSWORD`, `RESUMEN_EMAILS`).
+     - **Generación de PDF oficial para AutoFirma (`pdf_adhesion.py`, `reportlab`):** al recibir un envío en `POST /webhook-tally`, el backend genera el PDF oficial de 2 páginas rellenado con los datos del solicitante, guarda `ADHESION_PENDIENTE_FIRMA_{dni}.pdf` en su carpeta de Drive y se lo envía automáticamente por correo con instrucciones para firmarlo con Certificado Digital / AutoFirma.
 
 5. **Herramientas de Desarrollo (MCP):**
    - Configurados en `C:\Users\Charlie\.gemini\config\mcp_config.json`:
      - **`postgres-adhesion`:** **DBHub** (`@bytebase/dbhub@latest` vía `npx.cmd` nativo en Windows, sin Docker ni WSL). Expone `execute_sql` (lectura y escritura) y `search_objects` sobre la BD local `adhesion_higienistas`.
      - **`postgres-neon`:** **DBHub** en **modo solo lectura (`readonly = true` vía `dbhub-neon.toml`)** conectado a la BD de producción en **Neon**.
      - **`tally`:** Servidor MCP oficial de Tally (`https://api.tally.so/mcp`, transporte Streamable HTTP autenticado con API Key en `mcp_config.json`) para gestionar formularios, envíos y webhooks directamente.
+     - **`gcloud`:** Servidor MCP oficial de Google Cloud (`@google-cloud/gcloud-mcp` vía `npx.cmd`) autenticado sobre el proyecto `adhesion-higienistas`.
 
 ---
 
