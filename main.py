@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formataddr
 import hashlib
@@ -11,12 +12,12 @@ import os
 import re
 import secrets
 import smtplib
-from typing import Annotated, Any, List
+import threading
+from typing import Annotated, Any
 import httpx
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import HTMLResponse
 import psycopg2
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
@@ -29,14 +30,10 @@ from pdf_adhesion import generar_pdf_adhesion
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("adhesion")
 
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_SHEETS_SYNC_LOCK = threading.Lock()
+MAX_FIRMA_PDF_BYTES = 15 * 1024 * 1024
 
 # ============================================================================
 # CARGA OPCIONAL DE .env EN LOCAL (sin dependencias externas)
@@ -132,12 +129,22 @@ def obtener_credenciales_google():
     return creds
 
 
-def obtener_servicio_drive():
-    return build("drive", "v3", credentials=obtener_credenciales_google())
+def obtener_servicio_drive(creds=None):
+    return build(
+        "drive",
+        "v3",
+        credentials=creds or obtener_credenciales_google(),
+        cache_discovery=False,
+    )
 
 
-def obtener_servicio_sheets():
-    return build("sheets", "v4", credentials=obtener_credenciales_google())
+def obtener_servicio_sheets(creds=None):
+    return build(
+        "sheets",
+        "v4",
+        credentials=creds or obtener_credenciales_google(),
+        cache_discovery=False,
+    )
 
 
 def crear_carpeta_persona(servicio, nombre_apellidos: str, dni_nie: str) -> str:
@@ -197,204 +204,13 @@ async def health_check():
     return {"estado": "ok"}
 
 
-@app.get("/")
-async def mostrar_formulario():
-    return FileResponse("index.html")
-
-
-@app.post("/enviar-adhesion")
-async def recibir_formulario(
-    # Apartado 1: Datos de identificación
-    dni_nie: Annotated[str, Form()],
-    nombre_apellidos: Annotated[str, Form()],
-    fecha_nacimiento: Annotated[str, Form()],
-    domicilio_notificaciones: Annotated[str, Form()],
-    codigo_postal: Annotated[str, Form()],
-    localidad: Annotated[str, Form()],
-    id_isla_residencia: Annotated[int, Form()],
-    telefono: Annotated[str, Form()],
-    email: Annotated[str, Form()],
-    # Apartado 2: Acreditación y ejercicio
-    tipo_titulacion: Annotated[str, Form()],
-    centro_expedicion: Annotated[str, Form()],
-    anio_titulo: Annotated[int, Form()],
-    situacion_profesional: Annotated[str, Form()],
-    inscrito_censo_2015: Annotated[str, Form()],
-    islas_ejercicio: Annotated[List[int], Form()],
-    # Apartado 4: Documentación adjunta
-    archivo_dni: Annotated[UploadFile, File()],
-    # Opcionales
-    otra_titulacion_detalle: Annotated[str | None, Form()] = None,
-    detalle_situacion: Annotated[str | None, Form()] = None,
-    archivo_titulo: Annotated[UploadFile | None, File()] = None,
-    archivo_acreditacion: Annotated[UploadFile | None, File()] = None,
-):
-    tiene_titulo = bool(archivo_titulo and archivo_titulo.filename)
-    tiene_acreditacion = bool(archivo_acreditacion and archivo_acreditacion.filename)
-
-    if not tiene_titulo and not tiene_acreditacion:
-        raise HTTPException(
-            status_code=400,
-            detail="Debes adjuntar el Título Oficial o el Documento Acreditativo del ejercicio.",
-        )
-
-    # Validar que los archivos subidos sean PDF
-    for archivo in (archivo_dni, archivo_titulo, archivo_acreditacion):
-        if archivo and archivo.filename and not archivo.filename.lower().endswith(".pdf"):
-            raise HTTPException(
-                status_code=400,
-                detail=f"El archivo '{archivo.filename}' debe estar en formato PDF.",
-            )
-
-    dni_limpio = dni_nie.strip().upper()
-    nombre_limpio = nombre_apellidos.strip()
-    email_limpio = email.strip().lower()
-
-    # 1. Comprobar antes de subir a Drive que el DNI o email no estén ya registrados
-    conn = None
-    try:
-        conn = conectar_bd()
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT 1 FROM profesional WHERE dni_nie = %s OR email = %s;",
-            (dni_limpio, email_limpio),
-        )
-        if cur.fetchone():
-            raise HTTPException(
-                status_code=400,
-                detail="Ya existe una adhesión registrada con ese DNI/NIE o correo electrónico.",
-            )
-
-        # 2. Crear subcarpeta individual en Drive y subir los PDFs dentro
-        try:
-            servicio_drive = obtener_servicio_drive()
-            subcarpeta_id = crear_carpeta_persona(servicio_drive, nombre_limpio, dni_limpio)
-
-            dni_bytes = await archivo_dni.read()
-            dni_ruta = subir_a_drive(
-                servicio_drive,
-                dni_bytes,
-                f"DNI_{dni_limpio}.pdf",
-                "application/pdf",
-                subcarpeta_id,
-            )
-
-            titulo_nombre, titulo_ruta = None, None
-            if tiene_titulo:
-                titulo_bytes = await archivo_titulo.read()
-                titulo_nombre = archivo_titulo.filename
-                titulo_ruta = subir_a_drive(
-                    servicio_drive,
-                    titulo_bytes,
-                    f"TITULO_{dni_limpio}.pdf",
-                    "application/pdf",
-                    subcarpeta_id,
-                )
-
-            acred_nombre, acred_ruta = None, None
-            if tiene_acreditacion:
-                acred_bytes = await archivo_acreditacion.read()
-                acred_nombre = archivo_acreditacion.filename
-                acred_ruta = subir_a_drive(
-                    servicio_drive,
-                    acred_bytes,
-                    f"ACREDITACION_{dni_limpio}.pdf",
-                    "application/pdf",
-                    subcarpeta_id,
-                )
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Error subiendo archivos a Drive: {e}")
-
-        # 3. Guardar datos y enlaces en PostgreSQL
-        cur.execute(
-            """
-            INSERT INTO profesional (
-                dni_nie, nombre_apellidos, fecha_nacimiento, domicilio_notificaciones,
-                codigo_postal, localidad, id_isla_residencia, telefono, email,
-                tipo_titulacion, otra_titulacion_detalle, centro_expedicion, anio_titulo,
-                situacion_profesional, detalle_situacion, inscrito_censo_2015
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING id_profesional;
-            """,
-            (
-                dni_limpio,
-                nombre_limpio,
-                fecha_nacimiento,
-                domicilio_notificaciones.strip(),
-                codigo_postal.strip(),
-                localidad.strip(),
-                id_isla_residencia,
-                telefono.strip(),
-                email_limpio,
-                tipo_titulacion,
-                otra_titulacion_detalle.strip()
-                if otra_titulacion_detalle and otra_titulacion_detalle.strip()
-                else None,
-                centro_expedicion.strip(),
-                anio_titulo,
-                situacion_profesional,
-                detalle_situacion.strip()
-                if detalle_situacion and detalle_situacion.strip()
-                else None,
-                inscrito_censo_2015,
-            ),
-        )
-        id_prof = cur.fetchone()[0]
-
-        for id_isla in set(islas_ejercicio):
-            cur.execute(
-                "INSERT INTO profesional_isla_ejercicio (id_profesional, id_isla) VALUES (%s, %s);",
-                (id_prof, id_isla),
-            )
-
-        cur.execute(
-            """
-            INSERT INTO documentacion_adjunta (
-                id_profesional, dni_nombre_archivo, dni_ruta_archivo,
-                titulo_nombre_archivo, titulo_ruta_archivo,
-                acreditacion_nombre_archivo, acreditacion_ruta_archivo
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s);
-            """,
-            (
-                id_prof,
-                archivo_dni.filename,
-                dni_ruta,
-                titulo_nombre,
-                titulo_ruta,
-                acred_nombre,
-                acred_ruta,
-            ),
-        )
-
-        conn.commit()
-        return {
-            "estado": "ok",
-            "mensaje": "Adhesión registrada correctamente.",
-            "id_profesional": id_prof,
-            "carpeta_creada": f"{nombre_limpio} - {dni_limpio}",
-        }
-
-    except HTTPException:
-        if conn:
-            conn.rollback()
-        raise
-    except Exception as e:
-        if conn:
-            conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Error en base de datos: {e}")
-    finally:
-        if conn:
-            cur.close()
-            conn.close()
-
-
 # ============================================================================
 # WEBHOOK DE TALLY (POST /webhook-tally)
 # ============================================================================
 def verificar_firma_tally(raw_body: bytes, firma_recibida: str | None) -> bool:
     if not TALLY_SIGNING_SECRET:
-        logger.warning("TALLY_SIGNING_SECRET no configurado; omitiendo verificación de firma.")
-        return True
+        logger.error("TALLY_SIGNING_SECRET no configurado; rechazando webhook por seguridad.")
+        return False
     if not firma_recibida:
         return False
     calculada = base64.b64encode(
@@ -625,9 +441,21 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
         if archivo_acreditacion:
             validar_es_pdf(archivo_acreditacion, "Documento acreditativo")
 
-        # 3. Comprobar duplicados en PostgreSQL ANTES de subir a Drive
+        # 3. Comprobar idempotencia (reintento de Tally) y duplicados en PostgreSQL ANTES de subir a Drive
         conn = conectar_bd()
         cur = conn.cursor()
+        if submission_id and submission_id != "desconocido":
+            cur.execute(
+                "SELECT 1 FROM profesional WHERE tally_submission_id = %s;",
+                (submission_id,),
+            )
+            if cur.fetchone():
+                logger.info(
+                    "Reintento idempotente de Tally %s ya procesado anteriormente; ignorado sin error.",
+                    submission_id,
+                )
+                return
+
         cur.execute(
             "SELECT 1 FROM profesional WHERE dni_nie = %s OR email = %s;",
             (dni_limpio, email_limpio),
@@ -644,70 +472,177 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
             )
             return
 
-        # 4. Descargar PDFs desde Tally y subir a Google Drive
-        servicio_drive = obtener_servicio_drive()
-        subcarpeta_id = crear_carpeta_persona(servicio_drive, nombre_limpio, dni_limpio)
-
-        dni_bytes = descargar_pdf_tally(archivo_dni["url"])
-        dni_ruta = subir_a_drive(
-            servicio_drive,
-            dni_bytes,
-            f"DNI_{dni_limpio}.pdf",
-            "application/pdf",
-            subcarpeta_id,
-        )
-
-        titulo_nombre, titulo_ruta = None, None
-        if archivo_titulo:
-            titulo_bytes = descargar_pdf_tally(archivo_titulo["url"])
-            titulo_nombre = archivo_titulo.get("name") or f"TITULO_{dni_limpio}.pdf"
-            titulo_ruta = subir_a_drive(
-                servicio_drive,
-                titulo_bytes,
-                f"TITULO_{dni_limpio}.pdf",
-                "application/pdf",
-                subcarpeta_id,
-            )
-
-        acred_nombre, acred_ruta = None, None
-        if archivo_acreditacion:
-            acred_bytes = descargar_pdf_tally(archivo_acreditacion["url"])
-            acred_nombre = archivo_acreditacion.get("name") or f"ACREDITACION_{dni_limpio}.pdf"
-            acred_ruta = subir_a_drive(
-                servicio_drive,
-                acred_bytes,
-                f"ACREDITACION_{dni_limpio}.pdf",
-                "application/pdf",
-                subcarpeta_id,
-            )
-
-        firma_ruta = None
+        # 4. Fase A (en paralelo): crear subcarpeta en Drive, descargar archivos de Tally y generar PDF oficial
+        creds_google = obtener_credenciales_google()
         archivo_firma = extraer_archivo_tally(
             por_etiqueta.get("Firma del/de la profesional interesado/a")
         )
-        if archivo_firma and archivo_firma.get("url"):
+        lugar_firma_raw = por_etiqueta.get("Lugar de firma (municipio / localidad)", {}).get("value")
+        fecha_firma_raw = por_etiqueta.get("Fecha de firma", {}).get("value")
+        datos_pdf = {
+            "nombre_apellidos": nombre_limpio,
+            "dni_nie": dni_limpio,
+            "fecha_nacimiento": fecha_nacimiento,
+            "domicilio_notificaciones": domicilio,
+            "codigo_postal": codigo_postal,
+            "localidad": localidad,
+            "isla_residencia": ISLAS_NOMBRES.get(id_isla_residencia, isla_res_txt),
+            "telefono": telefono,
+            "email": email_limpio,
+            "tipo_titulacion": tipo_titulacion,
+            "otra_titulacion_detalle": otra_titulacion_detalle,
+            "centro_expedicion": centro_expedicion,
+            "anio_titulo": anio_titulo,
+            "situacion_profesional": situacion_profesional,
+            "detalle_situacion": detalle_situacion,
+            "islas_ejercicio": ", ".join(
+                ISLAS_NOMBRES[i] for i in sorted(islas_ejercicio_ids) if i in ISLAS_NOMBRES
+            ),
+            "inscrito_censo_2015": inscrito_censo_2015,
+            "tiene_titulo": bool(archivo_titulo),
+            "tiene_acreditacion": bool(archivo_acreditacion),
+            "lugar_firma": str(lugar_firma_raw).strip() if lugar_firma_raw else localidad,
+            "fecha_firma": str(fecha_firma_raw).strip() if fecha_firma_raw else None,
+        }
+
+        def _crear_subcarpeta() -> str:
+            return crear_carpeta_persona(
+                obtener_servicio_drive(creds_google), nombre_limpio, dni_limpio
+            )
+
+        def _descargar_firma_opcional() -> bytes | None:
+            if not (archivo_firma and archivo_firma.get("url")):
+                return None
             try:
-                firma_bytes = descargar_pdf_tally(archivo_firma["url"])
-                firma_mime = archivo_firma.get("mimeType") or "image/png"
-                firma_ruta = subir_a_drive(
-                    servicio_drive,
-                    firma_bytes,
-                    f"FIRMA_{dni_limpio}.png",
-                    firma_mime,
-                    subcarpeta_id,
+                return descargar_pdf_tally(archivo_firma["url"])
+            except Exception:
+                logger.exception("No se pudo descargar la firma dibujada del envío %s", submission_id)
+                return None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_carpeta = pool.submit(_crear_subcarpeta)
+            f_dni = pool.submit(descargar_pdf_tally, archivo_dni["url"])
+            f_titulo = (
+                pool.submit(descargar_pdf_tally, archivo_titulo["url"]) if archivo_titulo else None
+            )
+            f_acred = (
+                pool.submit(descargar_pdf_tally, archivo_acreditacion["url"])
+                if archivo_acreditacion
+                else None
+            )
+            f_firma = pool.submit(_descargar_firma_opcional)
+            f_pdf_oficial = pool.submit(generar_pdf_adhesion, datos_pdf)
+
+            subcarpeta_id = f_carpeta.result()
+            dni_bytes = f_dni.result()
+            titulo_bytes = f_titulo.result() if f_titulo else None
+            acred_bytes = f_acred.result() if f_acred else None
+            firma_bytes = f_firma.result()
+            pdf_adhesion_bytes = None
+            error_pdf_gen = None
+            try:
+                pdf_adhesion_bytes = f_pdf_oficial.result()
+            except Exception as e_gen:
+                error_pdf_gen = e_gen
+                logger.exception(
+                    "Error generando el PDF de adhesión para el envío %s", submission_id
                 )
+
+        # Fase B (en paralelo): subir todos los archivos a la subcarpeta en Google Drive
+        def _subir_con_id_hilo(contenido: bytes, nombre_archivo: str, mime_type: str) -> tuple[str, str]:
+            return subir_a_drive_con_id(
+                obtener_servicio_drive(creds_google),
+                contenido,
+                nombre_archivo,
+                mime_type,
+                subcarpeta_id,
+            )
+
+        def _subir_firma_hilo(contenido: bytes, mime_type: str) -> str | None:
+            try:
+                _, enlace = _subir_con_id_hilo(contenido, f"FIRMA_{dni_limpio}.png", mime_type)
+                return enlace
             except Exception:
                 logger.exception("No se pudo subir la firma dibujada del envío %s", submission_id)
+                return None
 
-        # 5. Insertar en PostgreSQL
+        titulo_nombre = (
+            (archivo_titulo.get("name") or f"TITULO_{dni_limpio}.pdf") if archivo_titulo else None
+        )
+        acred_nombre = (
+            (archivo_acreditacion.get("name") or f"ACREDITACION_{dni_limpio}.pdf")
+            if archivo_acreditacion
+            else None
+        )
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            u_dni = pool.submit(
+                _subir_con_id_hilo, dni_bytes, f"DNI_{dni_limpio}.pdf", "application/pdf"
+            )
+            u_titulo = (
+                pool.submit(
+                    _subir_con_id_hilo,
+                    titulo_bytes,
+                    f"TITULO_{dni_limpio}.pdf",
+                    "application/pdf",
+                )
+                if titulo_bytes is not None
+                else None
+            )
+            u_acred = (
+                pool.submit(
+                    _subir_con_id_hilo,
+                    acred_bytes,
+                    f"ACREDITACION_{dni_limpio}.pdf",
+                    "application/pdf",
+                )
+                if acred_bytes is not None
+                else None
+            )
+            u_firma = (
+                pool.submit(
+                    _subir_firma_hilo,
+                    firma_bytes,
+                    (archivo_firma.get("mimeType") or "image/png") if archivo_firma else "image/png",
+                )
+                if firma_bytes is not None
+                else None
+            )
+            u_pendiente = (
+                pool.submit(
+                    _subir_con_id_hilo,
+                    pdf_adhesion_bytes,
+                    f"ADHESION_PENDIENTE_FIRMA_{dni_limpio}.pdf",
+                    "application/pdf",
+                )
+                if pdf_adhesion_bytes is not None
+                else None
+            )
+
+            _, dni_ruta = u_dni.result()
+            titulo_ruta = u_titulo.result()[1] if u_titulo else None
+            acred_ruta = u_acred.result()[1] if u_acred else None
+            firma_ruta = u_firma.result() if u_firma else None
+            pendiente_file_id = None
+            if u_pendiente:
+                try:
+                    pendiente_file_id, _ = u_pendiente.result()
+                except Exception as e_up:
+                    error_pdf_gen = error_pdf_gen or e_up
+                    logger.exception(
+                        "Error subiendo ADHESION_PENDIENTE_FIRMA para el envío %s", submission_id
+                    )
+
+        # 5. Insertar en PostgreSQL en una sola transacción
         cur.execute(
             """
             INSERT INTO profesional (
                 dni_nie, nombre_apellidos, fecha_nacimiento, domicilio_notificaciones,
                 codigo_postal, localidad, id_isla_residencia, telefono, email,
                 tipo_titulacion, otra_titulacion_detalle, centro_expedicion, anio_titulo,
-                situacion_profesional, detalle_situacion, inscrito_censo_2015
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                situacion_profesional, detalle_situacion, inscrito_censo_2015,
+                tally_submission_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id_profesional;
             """,
             (
@@ -727,6 +662,7 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 situacion_profesional,
                 detalle_situacion,
                 inscrito_censo_2015,
+                submission_id if submission_id and submission_id != "desconocido" else None,
             ),
         )
         id_prof = cur.fetchone()[0]
@@ -745,8 +681,9 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 id_profesional, dni_nombre_archivo, dni_ruta_archivo,
                 titulo_nombre_archivo, titulo_ruta_archivo,
                 acreditacion_nombre_archivo, acreditacion_ruta_archivo,
-                firma_ruta_archivo, carpeta_drive_id, estado_firma, token_firma
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDIENTE', %s);
+                firma_ruta_archivo, carpeta_drive_id, adhesion_pendiente_drive_id,
+                estado_firma, token_firma
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDIENTE', %s);
             """,
             (
                 id_prof,
@@ -758,6 +695,7 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 acred_ruta,
                 firma_ruta,
                 subcarpeta_id,
+                pendiente_file_id,
                 token_firma,
             ),
         )
@@ -771,66 +709,54 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
             dni_limpio,
         )
 
-        # 6. Generar PDF oficial de 2 páginas relleno, guardarlo en Drive y enviarlo al solicitante para firma con AutoFirma
-        try:
-            lugar_firma_raw = por_etiqueta.get("Lugar de firma (municipio / localidad)", {}).get("value")
-            fecha_firma_raw = por_etiqueta.get("Fecha de firma", {}).get("value")
-            datos_pdf = {
-                "nombre_apellidos": nombre_limpio,
-                "dni_nie": dni_limpio,
-                "fecha_nacimiento": fecha_nacimiento,
-                "domicilio_notificaciones": domicilio,
-                "codigo_postal": codigo_postal,
-                "localidad": localidad,
-                "isla_residencia": ISLAS_NOMBRES.get(id_isla_residencia, isla_res_txt),
-                "telefono": telefono,
-                "email": email_limpio,
-                "tipo_titulacion": tipo_titulacion,
-                "otra_titulacion_detalle": otra_titulacion_detalle,
-                "centro_expedicion": centro_expedicion,
-                "anio_titulo": anio_titulo,
-                "situacion_profesional": situacion_profesional,
-                "detalle_situacion": detalle_situacion,
-                "islas_ejercicio": ", ".join(
-                    ISLAS_NOMBRES[i] for i in sorted(islas_ejercicio_ids) if i in ISLAS_NOMBRES
-                ),
-                "inscrito_censo_2015": inscrito_censo_2015,
-                "tiene_titulo": bool(archivo_titulo),
-                "tiene_acreditacion": bool(archivo_acreditacion),
-                "lugar_firma": str(lugar_firma_raw).strip() if lugar_firma_raw else localidad,
-                "fecha_firma": str(fecha_firma_raw).strip() if fecha_firma_raw else None,
-            }
-            pdf_adhesion_bytes = generar_pdf_adhesion(datos_pdf)
-            pendiente_file_id, _ = subir_a_drive_con_id(
-                servicio_drive,
-                pdf_adhesion_bytes,
-                f"ADHESION_PENDIENTE_FIRMA_{dni_limpio}.pdf",
-                "application/pdf",
-                subcarpeta_id,
-            )
-            cur.execute(
-                "UPDATE documentacion_adjunta SET adhesion_pendiente_drive_id = %s WHERE id_profesional = %s;",
-                (pendiente_file_id, id_prof),
-            )
-            conn.commit()
-            url_subida_firma = f"{PUBLIC_BASE_URL}/subir-firma/{token_firma}"
-            enviar_correo_pdf_solicitante(
-                email_destino=email_limpio,
-                nombre_apellidos=nombre_limpio,
-                dni_nie=dni_limpio,
-                pdf_bytes=pdf_adhesion_bytes,
-                url_subida=url_subida_firma,
-            )
-        except Exception:
-            logger.exception(
-                "Error generando/enviando el PDF de adhesión para firma del envío %s", submission_id
-            )
+        # 6. Fase C (en paralelo): enviar correo con PDF al solicitante y sincronizar Google Sheets
+        url_subida_firma = f"{PUBLIC_BASE_URL}/subir-firma/{token_firma}"
 
-        if GOOGLE_SHEET_ID:
+        def _enviar_correo_seguro() -> None:
+            if pdf_adhesion_bytes is None:
+                registrar_error_webhook(
+                    submission_id=submission_id,
+                    motivo=f"Adhesión guardada OK, pero falló generación de PDF oficial: {error_pdf_gen}",
+                    payload=None,
+                    dni_nie=dni_limpio,
+                    email=email_limpio,
+                )
+                return
+            try:
+                enviar_correo_pdf_solicitante(
+                    email_destino=email_limpio,
+                    nombre_apellidos=nombre_limpio,
+                    dni_nie=dni_limpio,
+                    pdf_bytes=pdf_adhesion_bytes,
+                    url_subida=url_subida_firma,
+                )
+            except Exception as e_mail:
+                logger.exception(
+                    "Error enviando el PDF de adhesión por correo del envío %s", submission_id
+                )
+                registrar_error_webhook(
+                    submission_id=submission_id,
+                    motivo=f"Adhesión guardada OK, pero falló envío de PDF por correo: {e_mail}",
+                    payload=None,
+                    dni_nie=dni_limpio,
+                    email=email_limpio,
+                )
+
+        def _sincronizar_sheets_seguro() -> None:
+            if not GOOGLE_SHEET_ID:
+                return
             try:
                 sincronizar_google_sheets()
             except Exception:
-                logger.exception("No se pudo sincronizar Google Sheets tras el envío %s", submission_id)
+                logger.exception(
+                    "No se pudo sincronizar Google Sheets tras el envío %s", submission_id
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_mail = pool.submit(_enviar_correo_seguro)
+            f_sheets = pool.submit(_sincronizar_sheets_seguro)
+            f_mail.result()
+            f_sheets.result()
     except Exception as e:
         if conn:
             conn.rollback()
@@ -1045,18 +971,19 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
     ]
     valores = [cabecera] + [[str(c) if c is not None else "" for c in fila] for fila in filas_bd]
 
-    sheets = obtener_servicio_sheets()
-    sheets.spreadsheets().values().clear(
-        spreadsheetId=target_sheet_id,
-        range="Adhesiones!A:Z",
-        body={},
-    ).execute()
-    sheets.spreadsheets().values().update(
-        spreadsheetId=target_sheet_id,
-        range="Adhesiones!A1",
-        valueInputOption="USER_ENTERED",
-        body={"values": valores},
-    ).execute()
+    with _SHEETS_SYNC_LOCK:
+        sheets = obtener_servicio_sheets()
+        sheets.spreadsheets().values().clear(
+            spreadsheetId=target_sheet_id,
+            range="Adhesiones!A:Z",
+            body={},
+        ).execute()
+        sheets.spreadsheets().values().update(
+            spreadsheetId=target_sheet_id,
+            range="Adhesiones!A1",
+            valueInputOption="RAW",
+            body={"values": valores},
+        ).execute()
     logger.info("Google Sheet %s sincronizado con %d adhesiones.", target_sheet_id, len(filas_bd))
     return len(filas_bd)
 
@@ -1270,9 +1197,9 @@ async def enviar_resumen_diario(request: Request):
     try:
         resultado = await run_in_threadpool(ejecutar_resumen_y_correo)
         return resultado
-    except Exception as e:
+    except Exception:
         logger.exception("Error ejecutando /enviar-resumen-diario")
-        raise HTTPException(status_code=500, detail=f"Error enviando resumen diario: {e}")
+        raise HTTPException(status_code=500, detail="Error interno enviando resumen diario.")
 
 
 # ============================================================================
@@ -1351,11 +1278,22 @@ def _buscar_por_token_firma(token: str) -> dict[str, Any] | None:
             conn.close()
 
 
+def _html_segura(contenido: str, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        contenido,
+        status_code=status_code,
+        headers={
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.get("/subir-firma/{token}", response_class=HTMLResponse)
 async def pagina_subir_firma(token: str):
     reg = await run_in_threadpool(_buscar_por_token_firma, token.strip())
     if not reg:
-        return HTMLResponse(
+        return _html_segura(
             _render_pagina_subida_firma(
                 "Enlace no válido",
                 "<div class='err'><b>Enlace no válido o expirado.</b><br>"
@@ -1365,11 +1303,11 @@ async def pagina_subir_firma(token: str):
         )
 
     if reg["estado_firma"] == "FIRMADO":
-        return HTMLResponse(
+        return _html_segura(
             _render_pagina_subida_firma(
                 "Documento ya recibido",
                 f"<div class='ok'><b>¡Tu documento firmado ya consta registrado!</b><br><br>"
-                f"Hola <b>{html.escape(reg['nombre_apellidos'])}</b> ({html.escape(reg['dni_nie'])}), "
+                f"Hola <b>{html.escape(reg['nombre_apellidos'])}</b>, "
                 "ya hemos archivado tu Documento de Adhesión firmado en tu expediente. "
                 "No necesitas realizar ninguna acción adicional.</div>",
             )
@@ -1381,7 +1319,8 @@ async def pagina_subir_firma(token: str):
         "<p>Selecciona tu <b>Documento de Adhesión ya firmado en formato PDF</b> "
         "(con AutoFirma / Certificado Digital o escaneado firmado a mano) para archivarlo "
         "automáticamente en tu expediente:</p>"
-        f"<form action='/subir-firma/{html.escape(token)}' method='post' enctype='multipart/form-data'>"
+        f"<form action='/subir-firma/{html.escape(token)}' method='post' enctype='multipart/form-data' "
+        "onsubmit=\"const b=this.querySelector('button[type=submit]');b.disabled=true;b.textContent='Subiendo documento...';\">"
         "<div class='file-box'>"
         "<input type='file' name='archivo_firmado' accept='.pdf,application/pdf' required>"
         "<p class='muted' style='margin:8px 0 0;'>Formato admitido: solo PDF (máximo 15 MB)</p>"
@@ -1389,10 +1328,10 @@ async def pagina_subir_firma(token: str):
         "<button type='submit' class='btn'>Enviar Documento Firmado</button>"
         "</form>"
     )
-    return HTMLResponse(_render_pagina_subida_firma("Subir Documento Firmado", cuerpo))
+    return _html_segura(_render_pagina_subida_firma("Subir Documento Firmado", cuerpo))
 
 
-def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> str:
+def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> bool:
     servicio_drive = obtener_servicio_drive()
     carpeta_id = reg["carpeta_drive_id"]
     if not carpeta_id:
@@ -1400,7 +1339,7 @@ def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> str:
             servicio_drive, reg["nombre_apellidos"], reg["dni_nie"]
         )
 
-    _, enlace_firmado = subir_a_drive_con_id(
+    firmado_file_id, enlace_firmado = subir_a_drive_con_id(
         servicio_drive,
         contenido_pdf,
         f"ADHESION_FIRMADA_{reg['dni_nie']}.pdf",
@@ -1408,11 +1347,9 @@ def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> str:
         carpeta_id,
     )
 
-    if reg["adhesion_pendiente_drive_id"]:
-        eliminar_archivo_drive(servicio_drive, reg["adhesion_pendiente_drive_id"])
-
     conn = None
     cur = None
+    actualizado = False
     try:
         conn = conectar_bd()
         cur = conn.cursor()
@@ -1423,16 +1360,25 @@ def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> str:
                 adhesion_firmada_ruta_archivo = %s,
                 adhesion_pendiente_drive_id = NULL,
                 fecha_firma_recibida = NOW()
-            WHERE id_profesional = %s;
+            WHERE id_profesional = %s
+              AND COALESCE(estado_firma, 'PENDIENTE') <> 'FIRMADO';
             """,
             (enlace_firmado, reg["id_profesional"]),
         )
+        actualizado = cur.rowcount > 0
         conn.commit()
     finally:
         if cur:
             cur.close()
         if conn:
             conn.close()
+
+    if not actualizado:
+        eliminar_archivo_drive(servicio_drive, firmado_file_id)
+        return False
+
+    if reg["adhesion_pendiente_drive_id"]:
+        eliminar_archivo_drive(servicio_drive, reg["adhesion_pendiente_drive_id"])
 
     if GOOGLE_SHEET_ID:
         try:
@@ -1445,7 +1391,7 @@ def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> str:
         reg["id_profesional"],
         reg["dni_nie"],
     )
-    return enlace_firmado
+    return True
 
 
 @app.post("/subir-firma/{token}", response_class=HTMLResponse)
@@ -1455,7 +1401,7 @@ async def recibir_documento_firmado(
 ):
     reg = await run_in_threadpool(_buscar_por_token_firma, token.strip())
     if not reg:
-        return HTMLResponse(
+        return _html_segura(
             _render_pagina_subida_firma(
                 "Enlace no válido",
                 "<div class='err'><b>Enlace no válido o expirado.</b></div>",
@@ -1464,7 +1410,7 @@ async def recibir_documento_firmado(
         )
 
     if reg["estado_firma"] == "FIRMADO":
-        return HTMLResponse(
+        return _html_segura(
             _render_pagina_subida_firma(
                 "Documento ya recibido",
                 "<div class='ok'><b>Tu documento firmado ya había sido registrado anteriormente.</b></div>",
@@ -1472,20 +1418,10 @@ async def recibir_documento_firmado(
         )
 
     nombre = (archivo_firmado.filename or "").lower()
-    contenido = await archivo_firmado.read()
+    contenido = await archivo_firmado.read(MAX_FIRMA_PDF_BYTES + 1)
 
-    if not nombre.endswith(".pdf") or not contenido.startswith(b"%PDF-"):
-        return HTMLResponse(
-            _render_pagina_subida_firma(
-                "Archivo no válido",
-                "<div class='err'><b>El archivo seleccionado no es un PDF válido.</b><br>"
-                f"Por favor, <a href='/subir-firma/{html.escape(token)}'>vuelve atrás</a> y sube el PDF firmado.</div>",
-            ),
-            status_code=400,
-        )
-
-    if len(contenido) > 15 * 1024 * 1024:
-        return HTMLResponse(
+    if len(contenido) > MAX_FIRMA_PDF_BYTES:
+        return _html_segura(
             _render_pagina_subida_firma(
                 "Archivo demasiado grande",
                 "<div class='err'><b>El archivo supera el límite de 15 MB.</b><br>"
@@ -1494,11 +1430,21 @@ async def recibir_documento_firmado(
             status_code=400,
         )
 
+    if not nombre.endswith(".pdf") or not contenido.startswith(b"%PDF-"):
+        return _html_segura(
+            _render_pagina_subida_firma(
+                "Archivo no válido",
+                "<div class='err'><b>El archivo seleccionado no es un PDF válido.</b><br>"
+                f"Por favor, <a href='/subir-firma/{html.escape(token)}'>vuelve atrás</a> y sube el PDF firmado.</div>",
+            ),
+            status_code=400,
+        )
+
     try:
-        await run_in_threadpool(_procesar_subida_firma, reg, contenido)
+        registrado = await run_in_threadpool(_procesar_subida_firma, reg, contenido)
     except Exception:
         logger.exception("Error procesando subida de documento firmado para token %s", token[:8])
-        return HTMLResponse(
+        return _html_segura(
             _render_pagina_subida_firma(
                 "Error temporal",
                 "<div class='err'><b>Hubo un error temporal guardando tu documento.</b><br>"
@@ -1507,7 +1453,15 @@ async def recibir_documento_firmado(
             status_code=500,
         )
 
-    return HTMLResponse(
+    if not registrado:
+        return _html_segura(
+            _render_pagina_subida_firma(
+                "Documento ya recibido",
+                "<div class='ok'><b>Tu documento firmado ya había sido registrado anteriormente.</b></div>",
+            )
+        )
+
+    return _html_segura(
         _render_pagina_subida_firma(
             "¡Documento firmado recibido!",
             f"<div class='ok'><b>¡Documento de Adhesión firmado recibido correctamente!</b><br><br>"

@@ -58,7 +58,7 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - `1`: Gran Canaria · `2`: Tenerife · `3`: Lanzarote · `4`: Fuerteventura · `5`: La Palma · `6`: La Gomera · `7`: El Hierro · `8`: La Graciosa.
 2. **`profesional`** (Apartados 1 y 2):
    - `id_profesional` (PK), `dni_nie` (`UNIQUE`), `nombre_apellidos`, `fecha_nacimiento` (`DATE`), `domicilio_notificaciones`, `codigo_postal`, `localidad`, `id_isla_residencia` (FK -> `isla`), `telefono`, `email` (`UNIQUE`).
-   - `tipo_titulacion`, `otra_titulacion_detalle` (obligatorio si `tipo_titulacion = 'OTRA'` vía `chk_otra_titulacion`), `centro_expedicion`, `anio_titulo` (`CHECK 1950..año actual`), `situacion_profesional`, `detalle_situacion`, `inscrito_censo_2015`, `fecha_registro`.
+   - `tipo_titulacion`, `otra_titulacion_detalle` (obligatorio si `tipo_titulacion = 'OTRA'` vía `chk_otra_titulacion`), `centro_expedicion`, `anio_titulo` (`CHECK 1950..año actual`), `situacion_profesional`, `detalle_situacion`, `inscrito_censo_2015`, `tally_submission_id` (`UNIQUE`, para idempotencia ante reintentos de Tally), `fecha_registro`.
 3. **`profesional_isla_ejercicio`** (N:M):
    - PK compuesta (`id_profesional`, `id_isla`).
 4. **`documentacion_adjunta`** (1:1 con `profesional`):

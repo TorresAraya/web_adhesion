@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS profesional (
     situacion_profesional situacion_profesional_enum NOT NULL,
     detalle_situacion VARCHAR(255),
     inscrito_censo_2015 censo_2015_enum NOT NULL,
+    tally_submission_id VARCHAR(100) UNIQUE,
     fecha_registro TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_otra_titulacion CHECK (
         tipo_titulacion <> 'OTRA'
