@@ -24,6 +24,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
+from pypdf import PdfReader
 
 from pdf_adhesion import generar_pdf_adhesion
 
@@ -300,6 +301,32 @@ def descargar_pdf_tally(url: str) -> bytes:
         resp = client.get(url)
         resp.raise_for_status()
         return resp.content
+
+
+def validar_documentos_capa1(
+    dni_bytes: bytes, titulo_bytes: bytes | None, acred_bytes: bytes | None
+) -> str:
+    """Validación determinista Capa 1: detecta PDFs duplicados (SHA-256) y DNI de 1 sola página."""
+    avisos: list[str] = []
+    h_dni = hashlib.sha256(dni_bytes).hexdigest()
+    h_tit = hashlib.sha256(titulo_bytes).hexdigest() if titulo_bytes else None
+    h_acr = hashlib.sha256(acred_bytes).hexdigest() if acred_bytes else None
+
+    if h_tit and h_tit == h_dni:
+        avisos.append("Archivo DNI duplicado en Título")
+    if h_acr and h_acr == h_dni:
+        avisos.append("Archivo DNI duplicado en Acreditación")
+    if h_tit and h_acr and h_tit == h_acr:
+        avisos.append("Archivo Título duplicado en Acreditación")
+
+    try:
+        num_paginas_dni = len(PdfReader(io.BytesIO(dni_bytes)).pages)
+        if num_paginas_dni < 2:
+            avisos.append("DNI con solo 1 página (verificar anverso y reverso)")
+    except Exception:
+        logger.warning("No se pudo contar las páginas del PDF de DNI.", exc_info=True)
+
+    return "OK" if not avisos else "REVISAR: " + " | ".join(avisos)
 
 
 def registrar_error_webhook(
@@ -681,6 +708,7 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
             )
 
         token_firma = secrets.token_urlsafe(32)
+        validacion_docs = validar_documentos_capa1(dni_bytes, titulo_bytes, acred_bytes)
 
         cur.execute(
             """
@@ -689,8 +717,8 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 titulo_nombre_archivo, titulo_ruta_archivo,
                 acreditacion_nombre_archivo, acreditacion_ruta_archivo,
                 firma_ruta_archivo, carpeta_drive_id, adhesion_pendiente_drive_id,
-                estado_firma, token_firma
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDIENTE', %s);
+                estado_firma, token_firma, validacion_docs
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDIENTE', %s, %s);
             """,
             (
                 id_prof,
@@ -704,6 +732,7 @@ def procesar_envio_tally(payload: dict[str, Any]) -> None:
                 subcarpeta_id,
                 pendiente_file_id,
                 token_firma,
+                validacion_docs,
             ),
         )
 
@@ -930,11 +959,11 @@ def _absorber_cambios_manuales_sheets(sheets, spreadsheet_id: str, conn, cur) ->
     try:
         resp = sheets.spreadsheets().values().get(
             spreadsheetId=spreadsheet_id,
-            range="Adhesiones!A2:Y",
+            range="Adhesiones!A2:Z",
         ).execute()
         filas_sheet = resp.get("values") or []
     except Exception:
-        logger.warning("No se pudo leer Adhesiones!A2:Y para absorber cambios manuales.", exc_info=True)
+        logger.warning("No se pudo leer Adhesiones!A2:Z para absorber cambios manuales.", exc_info=True)
         return 0
 
     if not filas_sheet:
@@ -947,7 +976,8 @@ def _absorber_cambios_manuales_sheets(sheets, spreadsheet_id: str, conn, cur) ->
                COALESCE(titulo_ruta_archivo, ''),
                COALESCE(acreditacion_ruta_archivo, ''),
                COALESCE(estado_firma, 'PENDIENTE'),
-               COALESCE(adhesion_firmada_ruta_archivo, '')
+               COALESCE(adhesion_firmada_ruta_archivo, ''),
+               COALESCE(validacion_docs, '')
         FROM documentacion_adjunta;
         """
     )
@@ -958,6 +988,7 @@ def _absorber_cambios_manuales_sheets(sheets, spreadsheet_id: str, conn, cur) ->
             "acreditacion": row[3],
             "estado": row[4],
             "firmada": row[5],
+            "val_docs": row[6],
         }
         for row in cur.fetchall()
     }
@@ -1024,6 +1055,11 @@ def _absorber_cambios_manuales_sheets(sheets, spreadsheet_id: str, conn, cur) ->
             set_clauses.append("estado_firma = 'FIRMADO_REVISAR'")
             set_clauses.append("fecha_firma_recibida = COALESCE(fecha_firma_recibida, NOW())")
 
+        # Col Z (25): Validación docs (si un humano marca OK tras revisar)
+        val_s = _celda(fila, 25)
+        if val_s.upper() == "OK" and actual["val_docs"].upper().startswith("REVISAR"):
+            set_clauses.append("validacion_docs = 'OK'")
+
         if set_clauses:
             params.append(pid)
             cur.execute(
@@ -1084,7 +1120,8 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
                 COALESCE(d.acreditacion_ruta_archivo, ''),
                 COALESCE(d.firma_ruta_archivo, ''),
                 COALESCE(d.estado_firma, 'PENDIENTE'),
-                COALESCE(d.adhesion_firmada_ruta_archivo, '')
+                COALESCE(d.adhesion_firmada_ruta_archivo, ''),
+                COALESCE(d.validacion_docs, 'OK')
             FROM profesional p
             JOIN isla ir ON ir.id_isla = p.id_isla_residencia
             LEFT JOIN documentacion_adjunta d ON d.id_profesional = p.id_profesional
@@ -1117,6 +1154,25 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
             """
         )
         filas_firmas_inc = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT
+                p.id_profesional,
+                TO_CHAR(p.fecha_registro AT TIME ZONE 'Atlantic/Canary', 'YYYY-MM-DD HH24:MI') AS fecha_ref,
+                p.dni_nie,
+                p.nombre_apellidos,
+                p.telefono,
+                p.email,
+                d.validacion_docs,
+                COALESCE(d.carpeta_drive_id, '')
+            FROM profesional p
+            JOIN documentacion_adjunta d ON d.id_profesional = p.id_profesional
+            WHERE COALESCE(d.validacion_docs, '') LIKE 'REVISAR%%'
+            ORDER BY p.fecha_registro DESC;
+            """
+        )
+        filas_docs_inc = cur.fetchall()
 
         cur.execute(
             """
@@ -1165,6 +1221,7 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
         "Firma dibujada (Drive)",
         "Estado firma",
         "PDF Adhesión Firmada (Drive)",
+        "Validación docs",
     ]
     valores = [cabecera] + [[str(c) if c is not None else "" for c in fila] for fila in filas_bd]
 
@@ -1202,6 +1259,19 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
             enlace,
         ])
 
+    for pid, fecha_ref, dni, nombre, tel, mail, val_motivo, carpeta_id in filas_docs_inc:
+        valores_inc.append([
+            "DOC_REVISAR",
+            str(fecha_ref or ""),
+            f"ID {pid}",
+            str(dni or ""),
+            str(nombre or ""),
+            str(tel or ""),
+            str(mail or ""),
+            str(val_motivo or ""),
+            f"https://drive.google.com/drive/folders/{carpeta_id}" if carpeta_id else "",
+        ])
+
     for id_err, fecha_err, sub_id, dni, mail, motivo in filas_errores_bd:
         tipo = "ERROR_SUBIDA_FIRMA" if str(sub_id).startswith("FIRMA_") else "ERROR_WEBHOOK"
         valores_inc.append([
@@ -1220,7 +1290,7 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
         sheets = obtener_servicio_sheets()
         sheets.spreadsheets().values().clear(
             spreadsheetId=target_sheet_id,
-            range="Adhesiones!A:Y",
+            range="Adhesiones!A:Z",
             body={},
         ).execute()
         sheets.spreadsheets().values().update(

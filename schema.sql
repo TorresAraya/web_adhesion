@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS documentacion_adjunta (
     estado_firma VARCHAR(20) NOT NULL DEFAULT 'PENDIENTE',
     token_firma VARCHAR(100) UNIQUE,
     fecha_firma_recibida TIMESTAMPTZ,
+    validacion_docs TEXT,
     fecha_subida TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_titulo_o_acreditacion CHECK (
         titulo_ruta_archivo IS NOT NULL OR acreditacion_ruta_archivo IS NOT NULL
