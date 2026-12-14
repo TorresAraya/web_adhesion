@@ -33,7 +33,7 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - Producción (elegida): **Neon** (plan Free) inicializada con `schema.sql` y conectada mediante `DATABASE_URL`.
    - Hosting Backend (producción activa): **Google Cloud Run** (`https://adhesion-chbc-461941631795.europe-west1.run.app`, región `europe-west1`, conectado a GitHub `TorresAraya/web_adhesion`, empaquetado con `Dockerfile`, credenciales OAuth inyectadas vía `GOOGLE_TOKEN_JSON`, firma `Tally-Signature` activa y health check en `GET /health`).
    - **Lectura sencilla, reportes y firma electrónica (AutoFirma):**
-     - **Google Sheets** (`GOOGLE_SHEET_ID`, creado por la app bajo el mismo scope `drive.file`): se sincroniza automáticamente con Neon tras cada adhesión y en el resumen diario (compartible en modo *Lector*).
+     - **Google Sheets** (`GOOGLE_SHEET_ID`, creado por la app bajo el mismo scope `drive.file`): sincronización inteligente bidireccional en columnas de gestión (`Estado firma` y enlaces `https://drive.google.com/` pegados manualmente se absorben primero hacia Neon antes de volcar `Adhesiones!A:Y` e `Incidencias`, preservando cualquier nota manual a partir de la columna `Z`).
      - **Resumen diario por correo** (`POST /enviar-resumen-diario`, protegido con `X-Cron-Secret`): disparado por **Google Cloud Scheduler** y enviado vía Gmail SMTP SSL (`SMTP_USER`, `SMTP_APP_PASSWORD`, `RESUMEN_EMAILS`).
      - **Generación de PDF oficial para AutoFirma (`pdf_adhesion.py`, `reportlab`) y subida automática (`/subir-firma/{token}`):** al recibir un envío en `POST /webhook-tally`, el backend genera el PDF oficial de 2 páginas rellenado, guarda `ADHESION_PENDIENTE_FIRMA_{dni}.pdf` en Drive y envía un correo desde `higienistascanarias@gmail.com` con el PDF adjunto y un botón personal `https://adhesion-chbc-...run.app/subir-firma/{token}`. Al subir el PDF firmado, el backend guarda `ADHESION_FIRMADA_{dni}.pdf`, borra el borrador pendiente de Drive, cambia `estado_firma` a `FIRMADO` en Neon y actualiza Google Sheets al instante.
 
@@ -67,7 +67,7 @@ Este documento define las decisiones técnicas fundamentales, la arquitectura de
    - `titulo_nombre_archivo`, `titulo_ruta_archivo` (nullable).
    - `acreditacion_nombre_archivo`, `acreditacion_ruta_archivo` (nullable).
    - `firma_ruta_archivo` (nullable, enlace de Google Drive a `FIRMA_{dni}.png` dibujada en Tally).
-   - `carpeta_drive_id`, `adhesion_pendiente_drive_id`, `adhesion_firmada_ruta_archivo`, `estado_firma` (`PENDIENTE` / `FIRMADO`), `token_firma` (`UNIQUE`), `fecha_firma_recibida`.
+   - `carpeta_drive_id`, `adhesion_pendiente_drive_id`, `adhesion_firmada_ruta_archivo`, `estado_firma` (`PENDIENTE` / `FIRMADO` [PAdES] / `FIRMADO_REVISAR` [modificado/escaneado sin PAdES]), `token_firma` (`UNIQUE`), `fecha_firma_recibida`.
    - Restricciones `CHECK`:
      - `chk_titulo_o_acreditacion`: al menos `titulo_ruta_archivo` o `acreditacion_ruta_archivo` debe ser no nulo.
      - `chk_titulo_completo` y `chk_acreditacion_completa`: evitan guardar nombre sin ruta o viceversa.

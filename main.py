@@ -308,6 +308,7 @@ def registrar_error_webhook(
     payload: dict[str, Any] | None = None,
     dni_nie: str | None = None,
     email: str | None = None,
+    sincronizar_sheets: bool = True,
 ) -> None:
     """Guarda el error en la tabla errores_webhook para auditoría en producción."""
     conn_err = None
@@ -336,6 +337,12 @@ def registrar_error_webhook(
             cur_err.close()
         if conn_err:
             conn_err.close()
+
+    if sincronizar_sheets and GOOGLE_SHEET_ID:
+        try:
+            sincronizar_google_sheets()
+        except Exception:
+            logger.warning("No se pudo sincronizar Sheets tras registrar incidencia %s", submission_id)
 
 
 def procesar_envio_tally(payload: dict[str, Any]) -> None:
@@ -790,7 +797,7 @@ def enviar_correo_pdf_solicitante(
         )
         return
 
-    nombre_archivo = f"Documento_Adhesion_{dni_nie}.pdf"
+    nombre_archivo = f"SIN_FIRMAR_Adhesion_{dni_nie}.pdf"
     bloque_boton = ""
     texto_paso3 = (
         "Envía el PDF ya firmado a <b>higienistascanarias@gmail.com</b> "
@@ -828,9 +835,10 @@ def enviar_correo_pdf_solicitante(
         "<ol>"
         "<li>Descarga el archivo PDF adjunto y comprueba que tus datos son correctos.</li>"
         "<li>Fírmalo con tu <b>Certificado Digital (FNMT / DNIe) mediante AutoFirma</b> "
-        "(<a href='https://firmaelectronica.gob.es/Home/Descargas.html'>descargar AutoFirma oficial</a>) "
+        "(<a href='https://firmaelectronica.gob.es/Home/Descargas.html'>descargar AutoFirma oficial</a>; "
+        "AutoFirma creará un archivo nuevo terminado en <code>_signed.pdf</code>) "
         "o, si no dispones de certificado digital, imprímelo, fírmalo a mano y escanéalo en PDF.</li>"
-        f"<li>{texto_paso3}</li>"
+        f"<li>{texto_paso3} <i>(Asegúrate de subir el archivo ya firmado y no el borrador <code>SIN_FIRMAR_...</code>).</i></li>"
         "</ol>"
         f"{bloque_boton}"
         "<p style='font-size:13px;color:#475569;margin-top:18px;'>"
@@ -884,18 +892,166 @@ async def webhook_tally(request: Request):
 # ============================================================================
 # SINCRONIZACIÓN A GOOGLE SHEETS (SOLO LECTURA) Y RESUMEN DIARIO POR CORREO
 # ============================================================================
+def _asegurar_pestana_sheets(sheets, spreadsheet_id: str, titulo: str) -> None:
+    """Crea la pestaña si aún no existe en el libro de Google Sheets."""
+    meta = sheets.spreadsheets().get(
+        spreadsheetId=spreadsheet_id,
+        fields="sheets.properties.title",
+    ).execute()
+    existentes = {
+        s.get("properties", {}).get("title")
+        for s in (meta.get("sheets") or [])
+    }
+    if titulo not in existentes:
+        sheets.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={
+                "requests": [
+                    {
+                        "addSheet": {
+                            "properties": {
+                                "title": titulo,
+                                "gridProperties": {"frozenRowCount": 1},
+                            }
+                        }
+                    }
+                ]
+            },
+        ).execute()
+        logger.info("Pestaña '%s' creada en Google Sheet %s.", titulo, spreadsheet_id)
+
+
+def _absorber_cambios_manuales_sheets(sheets, spreadsheet_id: str, conn, cur) -> int:
+    """Lee cambios manuales hechos en Google Sheets (Estado firma y enlaces Drive) y los consolida en Neon.
+
+    Evita que una sincronización posterior sobrescriba correcciones manuales hechas en el Excel,
+    sin degradar nunca un estado FIRMADO ya registrado automáticamente en Neon.
+    """
+    try:
+        resp = sheets.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id,
+            range="Adhesiones!A2:Y",
+        ).execute()
+        filas_sheet = resp.get("values") or []
+    except Exception:
+        logger.warning("No se pudo leer Adhesiones!A2:Y para absorber cambios manuales.", exc_info=True)
+        return 0
+
+    if not filas_sheet:
+        return 0
+
+    cur.execute(
+        """
+        SELECT id_profesional,
+               COALESCE(dni_ruta_archivo, ''),
+               COALESCE(titulo_ruta_archivo, ''),
+               COALESCE(acreditacion_ruta_archivo, ''),
+               COALESCE(estado_firma, 'PENDIENTE'),
+               COALESCE(adhesion_firmada_ruta_archivo, '')
+        FROM documentacion_adjunta;
+        """
+    )
+    neon_docs = {
+        row[0]: {
+            "dni": row[1],
+            "titulo": row[2],
+            "acreditacion": row[3],
+            "estado": row[4],
+            "firmada": row[5],
+        }
+        for row in cur.fetchall()
+    }
+
+    def _celda(fila: list[str], idx: int) -> str:
+        return str(fila[idx]).strip() if idx < len(fila) and fila[idx] is not None else ""
+
+    def _es_enlace_drive_manual(url_sheet: str, url_neon: str) -> bool:
+        if not url_sheet.startswith("https://drive.google.com/"):
+            return False
+        if url_sheet == url_neon:
+            return False
+        # Absorbe cualquier enlace pegado manualmente desde Drive (usp=drive_link) o si Neon estaba vacío
+        return ("usp=drive_link" in url_sheet) or (not url_neon)
+
+    actualizados = 0
+    for fila in filas_sheet:
+        raw_id = _celda(fila, 0)
+        if not raw_id.isdigit():
+            continue
+        pid = int(raw_id)
+        actual = neon_docs.get(pid)
+        if not actual:
+            continue
+
+        set_clauses: list[str] = []
+        params: list[Any] = []
+
+        # Col T (19): PDF DNI (Drive)
+        dni_s = _celda(fila, 19)
+        if _es_enlace_drive_manual(dni_s, actual["dni"]):
+            set_clauses.append("dni_ruta_archivo = %s")
+            params.append(dni_s)
+
+        # Col U (20): PDF Título (Drive)
+        tit_s = _celda(fila, 20)
+        if _es_enlace_drive_manual(tit_s, actual["titulo"]):
+            set_clauses.append("titulo_ruta_archivo = %s")
+            set_clauses.append("titulo_nombre_archivo = COALESCE(titulo_nombre_archivo, 'TITULO_MANUAL.pdf')")
+            params.append(tit_s)
+
+        # Col V (21): PDF Acreditación (Drive)
+        acr_s = _celda(fila, 21)
+        if _es_enlace_drive_manual(acr_s, actual["acreditacion"]):
+            set_clauses.append("acreditacion_ruta_archivo = %s")
+            set_clauses.append(
+                "acreditacion_nombre_archivo = COALESCE(acreditacion_nombre_archivo, 'ACREDITACION_MANUAL.pdf')"
+            )
+            params.append(acr_s)
+
+        # Col Y (24): PDF Adhesión Firmada (Drive)
+        fir_s = _celda(fila, 24)
+        if _es_enlace_drive_manual(fir_s, actual["firmada"]):
+            set_clauses.append("adhesion_firmada_ruta_archivo = %s")
+            params.append(fir_s)
+
+        # Col X (23): Estado firma (solo promociones: PENDIENTE -> FIRMADO_REVISAR/FIRMADO, FIRMADO_REVISAR -> FIRMADO)
+        est_s = _celda(fila, 23).upper()
+        est_n = (actual["estado"] or "PENDIENTE").upper()
+        if est_s == "FIRMADO" and est_n != "FIRMADO":
+            set_clauses.append("estado_firma = 'FIRMADO'")
+            set_clauses.append("fecha_firma_recibida = COALESCE(fecha_firma_recibida, NOW())")
+        elif est_s == "FIRMADO_REVISAR" and est_n == "PENDIENTE":
+            set_clauses.append("estado_firma = 'FIRMADO_REVISAR'")
+            set_clauses.append("fecha_firma_recibida = COALESCE(fecha_firma_recibida, NOW())")
+
+        if set_clauses:
+            params.append(pid)
+            cur.execute(
+                f"UPDATE documentacion_adjunta SET {', '.join(set_clauses)} WHERE id_profesional = %s;",
+                tuple(params),
+            )
+            actualizados += 1
+
+    if actualizados:
+        conn.commit()
+        logger.info("Absorbidos %d cambios manuales desde Google Sheets hacia Neon.", actualizados)
+    return actualizados
+
+
 def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
-    """Vuelca el listado completo de adhesiones desde PostgreSQL a la pestaña 'Adhesiones'."""
+    """Sincroniza cambios manuales del Sheet hacia Neon y vuelca Adhesiones (A:Y) e Incidencias."""
     target_sheet_id = (sheet_id or GOOGLE_SHEET_ID).strip()
     if not target_sheet_id:
         logger.warning("GOOGLE_SHEET_ID no configurado; omitiendo sincronización de Sheets.")
         return 0
 
+    sheets = obtener_servicio_sheets()
     conn = None
     cur = None
     try:
         conn = conectar_bd()
         cur = conn.cursor()
+        _absorber_cambios_manuales_sheets(sheets, target_sheet_id, conn, cur)
         cur.execute(
             """
             SELECT
@@ -936,6 +1092,47 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
             """
         )
         filas_bd = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT
+                p.id_profesional,
+                COALESCE(d.estado_firma, 'PENDIENTE') AS estado_firma,
+                TO_CHAR(
+                    COALESCE(d.fecha_firma_recibida, p.fecha_registro) AT TIME ZONE 'Atlantic/Canary',
+                    'YYYY-MM-DD HH24:MI'
+                ) AS fecha_ref,
+                p.dni_nie,
+                p.nombre_apellidos,
+                p.telefono,
+                p.email,
+                COALESCE(d.adhesion_firmada_ruta_archivo, ''),
+                COALESCE(d.carpeta_drive_id, '')
+            FROM profesional p
+            LEFT JOIN documentacion_adjunta d ON d.id_profesional = p.id_profesional
+            WHERE COALESCE(d.estado_firma, 'PENDIENTE') <> 'FIRMADO'
+            ORDER BY
+                CASE WHEN d.estado_firma = 'FIRMADO_REVISAR' THEN 0 ELSE 1 END,
+                COALESCE(d.fecha_firma_recibida, p.fecha_registro) DESC;
+            """
+        )
+        filas_firmas_inc = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT
+                id_error,
+                TO_CHAR(fecha_error AT TIME ZONE 'Atlantic/Canary', 'YYYY-MM-DD HH24:MI') AS fecha_err,
+                COALESCE(submission_id, ''),
+                COALESCE(dni_nie, ''),
+                COALESCE(email, ''),
+                motivo
+            FROM errores_webhook
+            ORDER BY fecha_error DESC
+            LIMIT 250;
+            """
+        )
+        filas_errores_bd = cur.fetchall()
     finally:
         if cur:
             cur.close()
@@ -971,11 +1168,59 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
     ]
     valores = [cabecera] + [[str(c) if c is not None else "" for c in fila] for fila in filas_bd]
 
+    cabecera_inc = [
+        "Tipo de incidencia",
+        "Fecha (Canarias)",
+        "ID / Ref",
+        "DNI / NIE",
+        "Nombre y Apellidos",
+        "Teléfono",
+        "Email",
+        "Detalle / Motivo",
+        "Enlace Drive",
+    ]
+    valores_inc: list[list[str]] = [cabecera_inc]
+
+    for pid, est, fecha_ref, dni, nombre, tel, mail, url_firmado, carpeta_id in filas_firmas_inc:
+        if est == "FIRMADO_REVISAR":
+            tipo = "FIRMA_REVISAR"
+            motivo = "Sin firma digital PAdES/AutoFirma — revisar firma física visualmente"
+            enlace = url_firmado or (f"https://drive.google.com/drive/folders/{carpeta_id}" if carpeta_id else "")
+        else:
+            tipo = "FIRMA_PENDIENTE"
+            motivo = "Pendiente de subir el Documento de Adhesión firmado"
+            enlace = f"https://drive.google.com/drive/folders/{carpeta_id}" if carpeta_id else ""
+        valores_inc.append([
+            tipo,
+            str(fecha_ref or ""),
+            f"ID {pid}",
+            str(dni or ""),
+            str(nombre or ""),
+            str(tel or ""),
+            str(mail or ""),
+            motivo,
+            enlace,
+        ])
+
+    for id_err, fecha_err, sub_id, dni, mail, motivo in filas_errores_bd:
+        tipo = "ERROR_SUBIDA_FIRMA" if str(sub_id).startswith("FIRMA_") else "ERROR_WEBHOOK"
+        valores_inc.append([
+            tipo,
+            str(fecha_err or ""),
+            str(sub_id or f"ERR-{id_err}"),
+            str(dni or ""),
+            "",
+            "",
+            str(mail or ""),
+            str(motivo or ""),
+            "",
+        ])
+
     with _SHEETS_SYNC_LOCK:
         sheets = obtener_servicio_sheets()
         sheets.spreadsheets().values().clear(
             spreadsheetId=target_sheet_id,
-            range="Adhesiones!A:Z",
+            range="Adhesiones!A:Y",
             body={},
         ).execute()
         sheets.spreadsheets().values().update(
@@ -984,7 +1229,25 @@ def sincronizar_google_sheets(sheet_id: str | None = None) -> int:
             valueInputOption="RAW",
             body={"values": valores},
         ).execute()
-    logger.info("Google Sheet %s sincronizado con %d adhesiones.", target_sheet_id, len(filas_bd))
+
+        _asegurar_pestana_sheets(sheets, target_sheet_id, "Incidencias")
+        sheets.spreadsheets().values().clear(
+            spreadsheetId=target_sheet_id,
+            range="Incidencias!A:Z",
+            body={},
+        ).execute()
+        sheets.spreadsheets().values().update(
+            spreadsheetId=target_sheet_id,
+            range="Incidencias!A1",
+            valueInputOption="RAW",
+            body={"values": valores_inc},
+        ).execute()
+    logger.info(
+        "Google Sheet %s sincronizado: %d adhesiones y %d incidencias.",
+        target_sheet_id,
+        len(filas_bd),
+        len(valores_inc) - 1,
+    )
     return len(filas_bd)
 
 
@@ -1000,12 +1263,13 @@ def obtener_datos_resumen() -> dict[str, Any]:
         cur.execute(
             """
             SELECT
-                COUNT(*) FILTER (WHERE estado_firma = 'FIRMADO') AS firmados,
-                COUNT(*) FILTER (WHERE COALESCE(estado_firma, 'PENDIENTE') <> 'FIRMADO') AS pendientes
+                COUNT(*) FILTER (WHERE estado_firma = 'FIRMADO') AS firmados_pades,
+                COUNT(*) FILTER (WHERE estado_firma = 'FIRMADO_REVISAR') AS firmados_revisar,
+                COUNT(*) FILTER (WHERE COALESCE(estado_firma, 'PENDIENTE') NOT IN ('FIRMADO', 'FIRMADO_REVISAR')) AS pendientes
             FROM documentacion_adjunta;
             """
         )
-        total_firmados, total_pendientes = cur.fetchone()
+        total_firmados_pades, total_firmados_revisar, total_pendientes = cur.fetchone()
 
         cur.execute(
             """
@@ -1052,10 +1316,25 @@ def obtener_datos_resumen() -> dict[str, Any]:
         )
         lista_errores_24h = cur.fetchall()
 
+        cur.execute(
+            """
+            SELECT p.id_profesional, p.nombre_apellidos, p.dni_nie, p.email, p.telefono,
+                   COALESCE(d.adhesion_firmada_ruta_archivo, ''),
+                   COALESCE(TO_CHAR(d.fecha_firma_recibida AT TIME ZONE 'Atlantic/Canary', 'YYYY-MM-DD HH24:MI'), '-')
+            FROM profesional p
+            JOIN documentacion_adjunta d ON d.id_profesional = p.id_profesional
+            WHERE d.estado_firma = 'FIRMADO_REVISAR'
+            ORDER BY d.fecha_firma_recibida DESC NULLS LAST, p.id_profesional DESC;
+            """
+        )
+        lista_revisar = cur.fetchall()
+
         return {
             "total_prof": total_prof,
-            "total_firmados": total_firmados,
+            "total_firmados": total_firmados_pades,
+            "total_firmados_revisar": total_firmados_revisar,
             "total_pendientes": total_pendientes,
+            "lista_revisar": lista_revisar,
             "nuevos_24h": nuevos_24h,
             "por_isla": por_isla,
             "total_errores": total_errores,
@@ -1115,6 +1394,26 @@ def construir_resumen_html(datos: dict[str, Any]) -> str:
             f"(errores históricos acumulados: {datos['total_errores']}).</p>"
         )
 
+    lista_revisar = datos.get("lista_revisar") or []
+    if lista_revisar:
+        filas_rev = "".join(
+            f"<tr><td>{r[0]}</td><td>{html.escape(str(r[1]))}</td><td>{html.escape(str(r[2]))}</td>"
+            f"<td>{html.escape(str(r[3]))}<br><span style='color:#64748b;'>{html.escape(str(r[4]))}</span></td>"
+            f"<td>{r[6]}</td>"
+            f"<td>{f'<a href=\"{html.escape(str(r[5]))}\">Ver PDF</a>' if r[5] else '-'}</td></tr>"
+            for r in lista_revisar
+        )
+        bloque_revisar = (
+            f"<p style='color:#b54708;'><b>Atención:</b> {len(lista_revisar)} documento(s) subido(s) sin firma "
+            "electrónica PAdES/AutoFirma (posible firma manuscrita/iOS). Conviene comprobar visualmente que están firmados:</p>"
+            "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;font-size:13px;'>"
+            "<tr style='background:#fffaeb;'><th>ID</th><th>Nombre</th><th>DNI/NIE</th>"
+            "<th>Contacto</th><th>Recibido (Canarias)</th><th>Documento</th></tr>"
+            f"{filas_rev}</table>"
+        )
+    else:
+        bloque_revisar = "<p style='color:#067647;'>No hay firmas pendientes de revisión visual.</p>"
+
     enlace_sheet = ""
     if GOOGLE_SHEET_ID:
         url_sheet = f"https://docs.google.com/spreadsheets/d/{GOOGLE_SHEET_ID}/edit"
@@ -1130,9 +1429,12 @@ def construir_resumen_html(datos: dict[str, Any]) -> str:
         "<h2>Resumen Diario — Adhesiones CHBC</h2>"
         f"<p><b>Total acumulado:</b> {datos['total_prof']} profesional(es) &nbsp;|&nbsp; "
         f"<b>Nuevas (últimas 24 h):</b> {len(nuevos)}<br>"
-        f"<b>Firmados (AutoFirma):</b> <span style='color:#067647;'>{datos.get('total_firmados', 0)}</span> &nbsp;|&nbsp; "
-        f"<b>Pendientes de firma:</b> <span style='color:#b54708;'>{datos.get('total_pendientes', 0)}</span></p>"
+        f"<b>Firmados (PAdES / AutoFirma):</b> <span style='color:#067647;'>{datos.get('total_firmados', 0)}</span> &nbsp;|&nbsp; "
+        f"<b>Firmados (revisión visual):</b> <span style='color:#b54708;'>{datos.get('total_firmados_revisar', 0)}</span> &nbsp;|&nbsp; "
+        f"<b>Pendientes de firma:</b> <span style='color:#b42318;'>{datos.get('total_pendientes', 0)}</span></p>"
         f"{enlace_sheet}"
+        "<h3>Firmas pendientes de revisión visual (FIRMADO_REVISAR)</h3>"
+        f"{bloque_revisar}"
         "<h3>Nuevas adhesiones (últimas 24 h)</h3>"
         f"{bloque_nuevos}"
         "<h3>Desglose por isla de residencia</h3>"
@@ -1160,10 +1462,15 @@ def ejecutar_resumen_y_correo() -> dict[str, Any]:
             "Faltan variables de correo (SMTP_USER, SMTP_APP_PASSWORD o RESUMEN_EMAILS)."
         )
 
+    aviso_rev = (
+        f" · {datos['total_firmados_revisar']} firma(s) a revisar"
+        if datos.get("total_firmados_revisar")
+        else ""
+    )
     msg = EmailMessage()
     msg["Subject"] = (
         f"[CHBC] Resumen diario adhesiones: {datos['total_prof']} total "
-        f"(+{len(datos['nuevos_24h'])} en 24h)"
+        f"(+{len(datos['nuevos_24h'])} en 24h){aviso_rev}"
     )
     msg["From"] = formataddr(("Comisión Gestora / Promotora CHBC", SMTP_USER))
     msg["To"] = ", ".join(destinatarios)
@@ -1223,7 +1530,10 @@ def _render_pagina_subida_firma(titulo: str, cuerpo_html: str) -> str:
     .btn:hover {{ background: #142847; }}
     .file-box {{ border: 2px dashed #cbd5e1; border-radius: 8px; padding: 18px; background: #f8fafc; text-align: center; margin: 14px 0; }}
     .ok {{ background: #ecfdf3; border: 1px solid #abefc6; color: #067647; padding: 14px 16px; border-radius: 8px; }}
+    .warn {{ background: #fffaeb; border: 1px solid #fedf89; color: #b54708; padding: 12px 14px; border-radius: 8px; font-size: 13.5px; margin: 14px 0; }}
     .err {{ background: #fef3f2; border: 1px solid #fecdca; color: #b42318; padding: 14px 16px; border-radius: 8px; }}
+    .check-row {{ display: flex; align-items: flex-start; gap: 10px; margin: 12px 0 4px; font-size: 14px; }}
+    .check-row input {{ margin-top: 3px; }}
     .muted {{ font-size: 13px; color: #64748b; margin-top: 16px; }}
   </style>
 </head>
@@ -1250,7 +1560,7 @@ def _buscar_por_token_firma(token: str) -> dict[str, Any] | None:
         cur = conn.cursor()
         cur.execute(
             """
-            SELECT p.id_profesional, p.dni_nie, p.nombre_apellidos,
+            SELECT p.id_profesional, p.dni_nie, p.nombre_apellidos, p.email,
                    d.carpeta_drive_id, d.adhesion_pendiente_drive_id,
                    d.estado_firma, d.adhesion_firmada_ruta_archivo
             FROM documentacion_adjunta d
@@ -1266,10 +1576,11 @@ def _buscar_por_token_firma(token: str) -> dict[str, Any] | None:
             "id_profesional": fila[0],
             "dni_nie": fila[1],
             "nombre_apellidos": fila[2],
-            "carpeta_drive_id": fila[3],
-            "adhesion_pendiente_drive_id": fila[4],
-            "estado_firma": fila[5],
-            "adhesion_firmada_ruta_archivo": fila[6],
+            "email": fila[3],
+            "carpeta_drive_id": fila[4],
+            "adhesion_pendiente_drive_id": fila[5],
+            "estado_firma": fila[6],
+            "adhesion_firmada_ruta_archivo": fila[7],
         }
     finally:
         if cur:
@@ -1289,6 +1600,57 @@ def _html_segura(contenido: str, status_code: int = 200) -> HTMLResponse:
     )
 
 
+_ESTADOS_FIRMADOS = ("FIRMADO", "FIRMADO_REVISAR")
+_PDF_SIG_MARKERS = (
+    b"/ByteRange",
+    b"/Type /Sig",
+    b"/Type/Sig",
+    b"/adbe.pkcs7.detached",
+    b"/adbe.pkcs7.sha1",
+    b"/ETSI.CAdES.detached",
+    b"/ETSI.RFC3161",
+)
+
+
+def analizar_pdf_firma(
+    contenido: bytes, sha256_borrador: str | None = None
+) -> tuple[str, str]:
+    """Clasifica el PDF subido en FIRMADO (PAdES), RECHAZADO_BORRADOR o FIRMADO_REVISAR."""
+    tiene_byterange = b"/ByteRange" in contenido
+    tiene_sig = any(m in contenido for m in _PDF_SIG_MARKERS[1:])
+    if tiene_byterange and tiene_sig:
+        return "FIRMADO", "Firma electrónica PAdES/PKCS#7 detectada"
+
+    if sha256_borrador:
+        sha256_subido = hashlib.sha256(contenido).hexdigest().lower()
+        if hmac.compare_digest(sha256_subido, sha256_borrador.strip().lower()):
+            return "RECHAZADO_BORRADOR", "El archivo coincide exactamente con el borrador sin firmar."
+
+    es_reportlab_intacto = (
+        b"ReportLab PDF Library" in contenido
+        and len(contenido) < 15_000
+        and contenido.count(b"%%EOF") == 1
+        and b"/Subtype /Image" not in contenido
+        and b"/Subtype/Image" not in contenido
+        and b"/Annots" not in contenido
+    )
+    if es_reportlab_intacto:
+        return "RECHAZADO_BORRADOR", "El archivo es el borrador original sin firma ni modificaciones."
+
+    return "FIRMADO_REVISAR", "PDF modificado/escaneado sin firma criptográfica PAdES"
+
+
+def _obtener_sha256_drive(servicio, file_id: str | None) -> str | None:
+    if not file_id:
+        return None
+    try:
+        meta = servicio.files().get(fileId=file_id, fields="sha256Checksum").execute()
+        return meta.get("sha256Checksum")
+    except Exception:
+        logger.warning("No se pudo obtener sha256Checksum del borrador %s en Drive.", file_id)
+        return None
+
+
 @app.get("/subir-firma/{token}", response_class=HTMLResponse)
 async def pagina_subir_firma(token: str):
     reg = await run_in_threadpool(_buscar_por_token_firma, token.strip())
@@ -1302,7 +1664,7 @@ async def pagina_subir_firma(token: str):
             status_code=404,
         )
 
-    if reg["estado_firma"] == "FIRMADO":
+    if reg["estado_firma"] in _ESTADOS_FIRMADOS:
         return _html_segura(
             _render_pagina_subida_firma(
                 "Documento ya recibido",
@@ -1319,20 +1681,46 @@ async def pagina_subir_firma(token: str):
         "<p>Selecciona tu <b>Documento de Adhesión ya firmado en formato PDF</b> "
         "(con AutoFirma / Certificado Digital o escaneado firmado a mano) para archivarlo "
         "automáticamente en tu expediente:</p>"
+        "<div class='warn'><b>Importante:</b> asegúrate de seleccionar el archivo <b>ya firmado</b> "
+        "(por ejemplo, el terminado en <code>_signed.pdf</code> generado por AutoFirma, o tu documento "
+        "escaneado con firma manuscrita), <b>no</b> el borrador original <code>SIN_FIRMAR_...</code> "
+        "recibido por correo.</div>"
         f"<form action='/subir-firma/{html.escape(token)}' method='post' enctype='multipart/form-data' "
-        "onsubmit=\"const b=this.querySelector('button[type=submit]');b.disabled=true;b.textContent='Subiendo documento...';\">"
+        "onsubmit=\"const b=this.querySelector('button[type=submit]');b.disabled=true;b.textContent='Validando y subiendo documento...';\">"
         "<div class='file-box'>"
         "<input type='file' name='archivo_firmado' accept='.pdf,application/pdf' required>"
         "<p class='muted' style='margin:8px 0 0;'>Formato admitido: solo PDF (máximo 15 MB)</p>"
         "</div>"
+        "<label class='check-row'>"
+        "<input type='checkbox' required>"
+        "<span>Confirmo que el PDF seleccionado <b>ya contiene mi firma</b>.</span>"
+        "</label>"
         "<button type='submit' class='btn'>Enviar Documento Firmado</button>"
         "</form>"
     )
     return _html_segura(_render_pagina_subida_firma("Subir Documento Firmado", cuerpo))
 
 
-def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> bool:
+def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> str:
     servicio_drive = obtener_servicio_drive()
+    sha256_borrador = _obtener_sha256_drive(servicio_drive, reg.get("adhesion_pendiente_drive_id"))
+    estado_detectado, detalle_firma = analizar_pdf_firma(contenido_pdf, sha256_borrador)
+
+    if estado_detectado == "RECHAZADO_BORRADOR":
+        logger.warning(
+            "Subida rechazada (borrador sin firmar) -> id_profesional=%s, dni=%s (%s)",
+            reg["id_profesional"],
+            reg["dni_nie"],
+            detalle_firma,
+        )
+        registrar_error_webhook(
+            submission_id=f"FIRMA_ID_{reg['id_profesional']}",
+            motivo=f"Intento de subir borrador sin firmar ({detalle_firma})",
+            dni_nie=reg["dni_nie"],
+            email=reg.get("email"),
+        )
+        return "RECHAZADO_BORRADOR"
+
     carpeta_id = reg["carpeta_drive_id"]
     if not carpeta_id:
         carpeta_id = crear_carpeta_persona(
@@ -1356,14 +1744,14 @@ def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> bool:
         cur.execute(
             """
             UPDATE documentacion_adjunta
-            SET estado_firma = 'FIRMADO',
+            SET estado_firma = %s,
                 adhesion_firmada_ruta_archivo = %s,
                 adhesion_pendiente_drive_id = NULL,
                 fecha_firma_recibida = NOW()
             WHERE id_profesional = %s
-              AND COALESCE(estado_firma, 'PENDIENTE') <> 'FIRMADO';
+              AND COALESCE(estado_firma, 'PENDIENTE') NOT IN ('FIRMADO', 'FIRMADO_REVISAR');
             """,
-            (enlace_firmado, reg["id_profesional"]),
+            (estado_detectado, enlace_firmado, reg["id_profesional"]),
         )
         actualizado = cur.rowcount > 0
         conn.commit()
@@ -1375,7 +1763,7 @@ def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> bool:
 
     if not actualizado:
         eliminar_archivo_drive(servicio_drive, firmado_file_id)
-        return False
+        return "YA_FIRMADO"
 
     if reg["adhesion_pendiente_drive_id"]:
         eliminar_archivo_drive(servicio_drive, reg["adhesion_pendiente_drive_id"])
@@ -1387,11 +1775,13 @@ def _procesar_subida_firma(reg: dict[str, Any], contenido_pdf: bytes) -> bool:
             logger.exception("Error re-sincronizando Google Sheets tras subir documento firmado.")
 
     logger.info(
-        "Documento firmado recibido OK -> id_profesional=%s, dni=%s",
+        "Documento firmado recibido OK -> id_profesional=%s, dni=%s, estado=%s (%s)",
         reg["id_profesional"],
         reg["dni_nie"],
+        estado_detectado,
+        detalle_firma,
     )
-    return True
+    return estado_detectado
 
 
 @app.post("/subir-firma/{token}", response_class=HTMLResponse)
@@ -1409,7 +1799,7 @@ async def recibir_documento_firmado(
             status_code=404,
         )
 
-    if reg["estado_firma"] == "FIRMADO":
+    if reg["estado_firma"] in _ESTADOS_FIRMADOS:
         return _html_segura(
             _render_pagina_subida_firma(
                 "Documento ya recibido",
@@ -1421,6 +1811,14 @@ async def recibir_documento_firmado(
     contenido = await archivo_firmado.read(MAX_FIRMA_PDF_BYTES + 1)
 
     if len(contenido) > MAX_FIRMA_PDF_BYTES:
+        await run_in_threadpool(
+            registrar_error_webhook,
+            f"FIRMA_ID_{reg['id_profesional']}",
+            f"Archivo de firma rechazado (>15 MB): {archivo_firmado.filename or 'sin_nombre'}",
+            None,
+            reg["dni_nie"],
+            reg.get("email"),
+        )
         return _html_segura(
             _render_pagina_subida_firma(
                 "Archivo demasiado grande",
@@ -1431,6 +1829,14 @@ async def recibir_documento_firmado(
         )
 
     if not nombre.endswith(".pdf") or not contenido.startswith(b"%PDF-"):
+        await run_in_threadpool(
+            registrar_error_webhook,
+            f"FIRMA_ID_{reg['id_profesional']}",
+            f"Archivo de firma rechazado (no es PDF válido): {archivo_firmado.filename or 'sin_nombre'}",
+            None,
+            reg["dni_nie"],
+            reg.get("email"),
+        )
         return _html_segura(
             _render_pagina_subida_firma(
                 "Archivo no válido",
@@ -1441,7 +1847,7 @@ async def recibir_documento_firmado(
         )
 
     try:
-        registrado = await run_in_threadpool(_procesar_subida_firma, reg, contenido)
+        resultado = await run_in_threadpool(_procesar_subida_firma, reg, contenido)
     except Exception:
         logger.exception("Error procesando subida de documento firmado para token %s", token[:8])
         return _html_segura(
@@ -1453,12 +1859,34 @@ async def recibir_documento_firmado(
             status_code=500,
         )
 
-    if not registrado:
+    if resultado == "RECHAZADO_BORRADOR":
+        return _html_segura(
+            _render_pagina_subida_firma(
+                "Documento sin firmar detectado",
+                "<div class='err'><b>Has subido el borrador original sin firmar.</b><br><br>"
+                "El archivo seleccionado es idéntico al documento sin firmar que te enviamos por correo. "
+                "Por favor:<br>"
+                "1. Fírmalo primero con <b>AutoFirma / Certificado Digital</b> (se guardará un archivo nuevo "
+                "terminado en <code>_signed.pdf</code>) o imprímelo, fírmalo a mano y escanéalo.<br>"
+                f"2. <a href='/subir-firma/{html.escape(token)}'><b>Pulsa aquí para volver y subir el PDF ya firmado</b></a>.</div>",
+            ),
+            status_code=400,
+        )
+
+    if resultado == "YA_FIRMADO":
         return _html_segura(
             _render_pagina_subida_firma(
                 "Documento ya recibido",
                 "<div class='ok'><b>Tu documento firmado ya había sido registrado anteriormente.</b></div>",
             )
+        )
+
+    nota_revision = ""
+    if resultado == "FIRMADO_REVISAR":
+        nota_revision = (
+            "<br><br><span style='font-size:13px;'><i>Nota: no se ha detectado firma electrónica "
+            "AutoFirma/PAdES incrustada, por lo que tu documento ha quedado marcado para verificación visual "
+            "de la firma manuscrita por la Comisión Gestora.</i></span>"
         )
 
     return _html_segura(
@@ -1467,6 +1895,7 @@ async def recibir_documento_firmado(
             f"<div class='ok'><b>¡Documento de Adhesión firmado recibido correctamente!</b><br><br>"
             f"Muchas gracias, <b>{html.escape(reg['nombre_apellidos'])}</b>. "
             "Tu documento ya está archivado en tu expediente de adhesión al Colegio Profesional de "
-            "Higienistas Bucodentales de Canarias (Ref. Exp.: 04/2/AGR). Ya puedes cerrar esta ventana.</div>",
+            f"Higienistas Bucodentales de Canarias (Ref. Exp.: 04/2/AGR).{nota_revision} "
+            "Ya puedes cerrar esta ventana.</div>",
         )
     )
